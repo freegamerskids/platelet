@@ -35,18 +35,25 @@ jobs:
         with:
           bun-version: '1.4.5'
           no-cache: true
-      - name: Install Blood 0.0.19 and the Wasm linker
+      - name: Install LLVM 23 for Blood's generated IR
         working-directory: ${{ runner.temp }}
         run: |
+          curl -fsSL --retry 3 -o llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo '8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  llvm.asc' | sha256sum --check
+          sudo install -m 644 llvm.asc /usr/share/keyrings/llvm.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends lld-18
+          sudo apt-get install -y --no-install-recommends clang-23 lld-23
+          echo 'BLOOD_CC=/usr/bin/clang-23' >> "$GITHUB_ENV"
+          echo 'BLOOD_WASM_LD=/usr/bin/wasm-ld-23' >> "$GITHUB_ENV"
+      - name: Install Blood 0.0.19
+        working-directory: ${{ runner.temp }}
+        run: |
           curl --fail --location --retry 3 -o blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
           echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tgz' | sha256sum --check
           mkdir toolchain
           tar -xzf blood.tgz -C toolchain
           echo "$PWD/toolchain" >> "$GITHUB_PATH"
-          echo 'BLOOD_CC=/usr/bin/clang-18' >> "$GITHUB_ENV"
-          echo 'BLOOD_WASM_LD=/usr/bin/wasm-ld-18' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - run: blood pkg fetch
       - run: npm run typecheck

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds js/platelet.wasm. Needs Blood 0.0.19, Clang 16+ and wasm-ld; without wasm-ld on PATH, the
+# Builds js/platelet.wasm. CI uses Blood 0.0.19, Clang 23 and wasm-ld; without wasm-ld on PATH, the
 # linker that ships with Rust is used.
 set -eu
 cd "$(dirname "$0")/.."

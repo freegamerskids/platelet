@@ -96,7 +96,7 @@ const renderer = new Renderer(wasm)
 
 ## Building from source
 
-Contributors need Node.js with npm, Bun, [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 16+ and `wasm-ld` or Rust's bundled linker. Put `blood` on `PATH`.
+Contributors need Node.js with npm, Bun, [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang and `wasm-ld` or Rust's bundled linker. Put `blood` on `PATH`. Use LLVM 23 to match CI. Clang 18 and earlier cannot parse the `getelementptr nuw` instructions Blood emits. If your tools have versioned names, set `BLOOD_CC=clang-23` and `BLOOD_WASM_LD=wasm-ld-23` in your environment.
 
 ```sh
 bun install --frozen-lockfile
