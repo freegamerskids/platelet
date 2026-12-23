@@ -25,7 +25,7 @@ priv fn style(size: f32) -> base.TextStyle {
 }
 
 priv fn options(strut: base.TextStyle) -> Options {
-    Options { white_space: .Normal, word_break: .Normal, align: .Start, ellipsis: false, clamp: 0, strut }
+    Options { white_space: .Normal, word_break: .Normal, align: .Start, direction: .Ltr, ellipsis: false, clamp: 0, strut }
 }
 
 priv fn lists() -> Vec<Vec<str>> { [["Inter", "sans-serif"], ["Anybody"], ["Nothing"]] }
@@ -391,7 +391,7 @@ test "nothing traps" (seed: u64) {
             // Spans that split characters, overlap or lie outside.
             let mid = (next[22] % 40).to_u32()
             let spans = [Span { start: 0, end: mid, style: s, node: 0 }, Span { start: mid, end: 1000, style: style(12.0), node: 1 }, Span { start: 9, end: 2, style: s, node: 2 }]
-            let o = Options { white_space: modes[next[23] % 5], word_break: breaks[next[23] / 5 % 3], align: .Center, ellipsis: next[23] / 15 % 2 == 0, clamp: (next[23] / 30 % 3).to_u32(), strut: s }
+            let o = Options { white_space: modes[next[23] % 5], word_break: breaks[next[23] / 5 % 3], align: .Center, direction: if next[23] & 1 == 0 { .Ltr } else { .Rtl }, ellipsis: next[23] / 15 % 2 == 0, clamp: (next[23] / 30 % 3).to_u32(), strut: s }
             for p in [Paragraph.new(f, lists(), text, spans, o), Paragraph.new(none, [], text, spans, o)] {
                 for width in odd { assert p.lines(width).size.h == p.measure(width).h }
                 assert p.lines(std.f32.INFINITY).runs.len() < 100
@@ -404,4 +404,225 @@ test "nothing traps" (seed: u64) {
 test "right-to-left text is recognized" {
     assert needs_bidi(std.bytes.of_str("abc שלום")) && needs_bidi(std.bytes.of_str("سلام")) && needs_bidi(std.bytes.of_str("a\u{202e}b"))
     assert !needs_bidi(std.bytes.of_str("Ünï 漢字 👍\u{feff}\u{fe0f}"))
+}
+
+/// Scalar values and resolved levels, for comparison with FriBidi --levels.
+priv fn bidi_levels(text: str) -> (u8, Vec<u8>) {
+    let chars: Vec<u32> = []
+    for c in text.chars() { let ch: u32 = c; chars.push(ch) }
+    let b = Bidi.new(chars.view_of())
+    (b.paragraph, b.levels)
+}
+
+test "implicit bidi levels and visual indices match FriBidi" {
+    let cases: [(str, u8, Vec<u8>, Vec<u32>); 6] = [
+        ("abc שלום 123!", 0, [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 0], [0, 1, 2, 3, 9, 10, 11, 8, 7, 6, 5, 4, 12]),
+        ("hello שלום 123 world", 0, [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0], [0, 1, 2, 3, 4, 5, 11, 12, 13, 10, 9, 8, 7, 6, 14, 15, 16, 17, 18, 19]),
+        ("سلام 123 abc!", 1, [1, 1, 1, 1, 1, 2, 2, 2, 1, 2, 2, 2, 1], [12, 9, 10, 11, 8, 5, 6, 7, 4, 3, 2, 1, 0]),
+        ("abc 123 שלום", 0, [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], [0, 1, 2, 3, 4, 5, 6, 7, 11, 10, 9, 8]),
+        ("123 שלום abc", 1, [2, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2], [9, 10, 11, 8, 7, 6, 5, 4, 3, 0, 1, 2]),
+        ("(שלום) [abc] 12-34", 1, [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2], [13, 14, 15, 16, 17, 12, 11, 8, 9, 10, 7, 6, 5, 4, 3, 2, 1, 0]),
+    ]
+    for (text, paragraph, want_levels, want_order) in cases {
+        let got = bidi_levels(text)
+        std.test.assert_eq("paragraph $text", got.0, paragraph)
+        std.test.assert_eq("levels $text", got.1, want_levels)
+        let chars: Vec<u32> = []
+        for c in text.chars() { let ch: u32 = c; chars.push(ch) }
+        std.test.assert_eq("order $text", visual_indices(got.1.view_of(), 0, chars.len().to_u32()), want_order)
+    }
+    assert unsupported_bidi_text(std.bytes.of_str("a\u{202e}b"))
+    assert unsupported_bidi_text(std.bytes.of_str("\u{0710}"))
+    assert !unsupported_bidi_text(std.bytes.of_str("abc שלום 123"))
+}
+
+test "explicit CSS direction controls levels and visual order" {
+    let chars: Vec<u32> = []
+    for c in "abc שלום 123!".chars() { let ch: u32 = c; chars.push(ch) }
+    let ltr = Bidi.with_direction(chars.view_of(), .Ltr)
+    let rtl = Bidi.with_direction(chars.view_of(), .Rtl)
+    std.test.assert_eq("LTR levels", ltr.levels, [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 0])
+    std.test.assert_eq("RTL levels", rtl.levels, [2, 2, 2, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1])
+    std.test.assert_eq("LTR order", visual_indices(ltr.levels.view_of(), 0, chars.len().to_u32()), [0, 1, 2, 3, 9, 10, 11, 8, 7, 6, 5, 4, 12])
+    std.test.assert_eq("RTL order", visual_indices(rtl.levels.view_of(), 0, chars.len().to_u32()), [12, 9, 10, 11, 8, 7, 6, 5, 4, 3, 0, 1, 2])
+}
+
+/// Fonts with Latin, Hebrew and Arabic fallback in one family list.
+priv fn bidi_fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError, font.Error } {
+    let f = fonts()?
+    f.add("Noto", font.Font.open(std.sys.Fs.read("fixtures/fonts/noto-sans-hebrew-regular.ttf") ?? std.sys.Fs.read("../../fixtures/fonts/noto-sans-hebrew-regular.ttf")?)?)
+    f.add("Noto", font.Font.open(std.sys.Fs.read("fixtures/fonts/noto-naskh-arabic-regular.ttf") ?? std.sys.Fs.read("../../fixtures/fonts/noto-naskh-arabic-regular.ttf")?)?)
+    f
+}
+
+priv fn bidi_lists() -> Vec<Vec<str>> { [["Inter", "Noto"], ["Noto"]] }
+
+/// Glyph IDs in visual run order, for deterministic Noto comparisons.
+priv fn glyph_ids(l: Lines) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in l.runs { for g in r.glyphs { out.push(g.glyph) } }
+    out
+}
+
+test "Hebrew and mixed text are placed in visual order" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let hebrew = plain(f, "שלום", options(base.TextStyle { families: 1, ..style(20.0) }))
+        // Paragraph.new uses the standard lists, so construct this case with Noto first.
+        let bytes = std.bytes.of_str("שלום")
+        let p = Paragraph.new(f, bidi_lists(), bytes, [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { families: 1, ..style(20.0) }, node: 7 }], options(style(20.0)))
+        let l = p.lines(500.0)
+        std.test.assert_eq("Hebrew visual glyphs", glyph_ids(l), [23, 124, 55, 96])
+        assert near(l.size.w, 44.54)
+
+        let mixed_bytes = std.bytes.of_str("abc שלום 123!")
+        let mixed = Paragraph.new(f, bidi_lists(), mixed_bytes, [Span { start: 0, end: mixed_bytes.len().to_u32(), style: base.TextStyle { families: 0, ..style(20.0) }, node: 7 }], options(style(20.0)))
+        let line = mixed.lines(500.0)
+        // Latin remains LTR, the Hebrew run is reversed, and European digits remain LTR.
+        assert line.runs.len() >= 3
+        assert line.size.w == mixed.measure(500.0).w
+    }
+}
+
+test "Arabic contextual runs keep HarfBuzz order and advances" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let cases: [(str, Vec<u32>, f32); 2] = [("سلام", [485, 1576, 450, 250], 35.14), ("محمد", [182, 487, 139, 488], 40.18)]
+        for (text, want, width) in cases {
+            let bytes = std.bytes.of_str(text)
+            let p = Paragraph.new(f, bidi_lists(), bytes, [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { families: 1, ..style(20.0) }, node: 7 }], options(base.TextStyle { families: 1, ..style(20.0) }))
+            let l = p.lines(500.0)
+            std.test.assert_eq("Arabic glyphs $text", glyph_ids(l), want)
+            assert near(l.size.w, width)
+            assert near(p.max_width, width)
+        }
+    }
+}
+
+test "bidi paragraphs and trailing spaces keep their own direction" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let text = "abc\nשלום"
+        let bytes = std.bytes.of_str(text)
+        let p = Paragraph.new(f, bidi_lists(), bytes, [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { families: 0, ..style(20.0) }, node: 7 }], Options { white_space: .PreLine, ..options(style(20.0)) })
+        let l = p.lines(500.0)
+        assert rows(l).len() == 2
+        assert l.size == p.measure(500.0)
+
+        let trailing = std.bytes.of_str("שלום  ")
+        let q = Paragraph.new(f, bidi_lists(), trailing, [Span { start: 0, end: trailing.len().to_u32(), style: base.TextStyle { families: 1, ..style(20.0) }, node: 7 }], Options { white_space: .Pre, ..options(base.TextStyle { families: 1, ..style(20.0) }) })
+        let line = q.lines(500.0)
+        assert line.size == q.measure(500.0)
+        assert line.runs.len() > 0
+    }
+}
+
+test "bidi spans keep their nodes and visual order" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let text = "abc שלום"
+        let bytes = std.bytes.of_str(text)
+        let spans = [
+            Span { start: 0, end: 3, style: base.TextStyle { families: 0, ..style(20.0) }, node: 1 },
+            Span { start: 3, end: bytes.len().to_u32(), style: base.TextStyle { families: 1, ..style(20.0) }, node: 2 },
+        ]
+        let p = Paragraph.new(f, bidi_lists(), bytes, spans, options(style(20.0)))
+        let l = p.lines(500.0)
+        assert l.runs.len() >= 2
+        let nodes: Vec<u32> = []
+        for r in l.runs { nodes.push(r.node) }
+        assert nodes.contains(1) && nodes.contains(2)
+        assert l.size == p.measure(500.0)
+    }
+}
+
+/// Absolute glyph origins from HarfBuzz at 42px, plus the alignment offset in a 560px content box.
+priv fn check_hebrew_origins(l: Lines, left: f32) needs { std.test.Asserts } {
+    let want: [f32; 9] = [0.0, 28.728, 50.652, 63.294, 88.2, 99.54, 127.848, 140.49, 162.414]
+    std.test.assert_eq("Hebrew runs", l.runs.len(), 1)
+    let r = l.runs[0]
+    assert near(r.x, left) && near(r.width, 193.074)
+    std.test.assert_eq("Hebrew glyphs", r.glyphs.len(), want.len())
+    for i in 0..want.len() {
+        let at = r.x + r.glyphs[i].x
+        if !near(at, left + want[i]) { std.test.fail_msg("Hebrew glyph $i at $at, not ${left + want[i]}") }
+    }
+    // The last HarfBuzz advance is 730/1000 em, so the aligned line ends at its inline edge.
+    assert near(r.x + r.glyphs[8].x + 730.0 * 0.042, left + 193.074)
+}
+
+test "bidi alignment places absolute run and glyph origins" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let bytes = std.bytes.of_str("שלום עולם")
+        let span = [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { families: 1, ..style(42.0) }, node: 7 }]
+        for (align, direction, left) in [
+            (base.TextAlign.Start, base.TextDirection.Ltr, 0.0f32),
+            (.Start, .Rtl, 366.926), (.Left, .Rtl, 0.0), (.Right, .Rtl, 366.926),
+            (.Start, .Ltr, 0.0), (.Right, .Ltr, 366.926),
+        ] {
+            let p = Paragraph.new(f, bidi_lists(), bytes, span, Options { align, direction, ..options(base.TextStyle { families: 1, ..style(42.0) }) })
+            let l = p.lines(560.0)
+            assert near(l.size.w, 193.074)
+            check_hebrew_origins(l, left)
+        }
+
+        // Mixed visual runs stay contiguous and every glyph origin stays inside its own run.
+        for text in ["abc שלום 123!", "שלום abc 123", "سلام العالم"] {
+            let mixed = std.bytes.of_str(text)
+            let mixed_span = [Span { start: 0, end: mixed.len().to_u32(), style: base.TextStyle { families: 0, ..style(20.0) }, node: 7 }]
+            for (align, direction) in [(base.TextAlign.Start, base.TextDirection.Rtl), (.Left, .Rtl), (.Right, .Rtl), (.Start, .Ltr)] {
+                let p = Paragraph.new(f, bidi_lists(), mixed, mixed_span, Options { align, direction, ..options(base.TextStyle { families: 0, ..style(20.0) }) })
+                let l = p.lines(560.0)
+                let start = if align is .Left || direction is .Ltr && align is .Start { 0.0 } else { 560.0 - l.size.w }
+                let edge = start
+                for r in l.runs {
+                    assert near(r.x, edge)
+                    for g in r.glyphs {
+                        let at = r.x + g.x
+                        assert at >= r.x - 0.03 && at <= r.x + r.width + 0.03
+                    }
+                    edge += r.width
+                }
+                assert near(edge, start + l.size.w)
+                assert edge >= -0.03 && edge <= 560.03
+            }
+        }
+    }
+}
+
+test "RTL wrapping, ellipsis and alignment preserve line measurement" {
+    provide { std.sys.SystemFs } {
+        let f = bidi_fonts()?
+        let text = "שלום עולם שלום עולם"
+        let bytes = std.bytes.of_str(text)
+        let span = [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { families: 1, ..style(20.0) }, node: 7 }]
+        let p = Paragraph.new(f, bidi_lists(), bytes, span, options(base.TextStyle { families: 1, ..style(20.0) }))
+        assert p.pieces.len() == 4
+        for width in [50.0f32, 80.0, 120.0, 500.0] {
+            let l = p.lines(width)
+            assert l.size == p.measure(width)
+            assert l.size.w <= width + 0.03
+        }
+        assert rows(p.lines(50.0)).len() > 1
+        let aligned = Paragraph.new(f, bidi_lists(), bytes, span, Options { align: .Start, direction: .Rtl, ..options(base.TextStyle { families: 1, ..style(20.0) }) }).lines(500.0)
+        assert aligned.runs[0].x == 500.0 - aligned.size.w
+        let ended = Paragraph.new(f, bidi_lists(), bytes, span, Options { align: .End, direction: .Rtl, ..options(base.TextStyle { families: 1, ..style(20.0) }) }).lines(500.0)
+        assert ended.runs[0].x == 0.0
+        let default_ltr = Paragraph.new(f, bidi_lists(), bytes, span, Options { align: .Start, direction: .Ltr, ..options(base.TextStyle { families: 1, ..style(20.0) }) }).lines(500.0)
+        assert default_ltr.runs[0].x == 0.0
+        let default_end = Paragraph.new(f, bidi_lists(), bytes, span, Options { align: .End, direction: .Ltr, ..options(base.TextStyle { families: 1, ..style(20.0) }) }).lines(500.0)
+        assert default_end.runs[0].x == 500.0 - default_end.size.w
+
+        let cut = Paragraph.new(f, bidi_lists(), bytes, span, Options { white_space: .NoWrap, ellipsis: true, ..options(base.TextStyle { families: 1, ..style(20.0) }) }).lines(60.0)
+        assert cut.size.w <= 60.03
+        assert cut.runs[cut.runs.len() - 1].glyphs.len() > 0
+        // The tail is at the visual left of an RTL line, not appended at the logical right.
+        let tail = cut.runs[0]
+        let first = cut.runs[1]
+        assert tail.x + tail.width <= first.x + 0.03
+        let visual_width: f32 = 0.0
+        for r in cut.runs { visual_width += r.width }
+        assert near(visual_width, cut.size.w)
+    }
 }

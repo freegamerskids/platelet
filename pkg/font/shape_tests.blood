@@ -56,6 +56,54 @@ test "glyphs, clusters and positions are those of HarfBuzz" {
     }
 }
 
+/// Compares one directed run with hb-shape --shapers=ot --output-format=json --no-glyph-names.
+priv fn check_directed(name: str, text: str, rtl: bool, want: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error } {
+    let f = load_font(name)?
+    let chars: Vec<u32> = []
+    for c in text.chars() { let ch: u32 = c; chars.push(ch) }
+    let got: Vec<Glyph> = []
+    f.shape_direction(chars, f.coords(400.0), true, rtl, mut got)
+    let fields = want.split(" ")
+    if got.len() != fields.len() { std.test.fail_msg("$name $text: ${got.len()} glyphs, not ${fields.len()}") }
+    for i in 0..std.num.min<u64>(got.len(), fields.len()) {
+        let parts = fields[i].split(":")
+        let g = got[i]
+        let id = std.num.parse_u64(parts[0]) ?? 0
+        let cluster = std.num.parse_u64(parts[1]) ?? 0
+        let advance = std.num.parse_f64(parts[2]) ?? 0.0
+        let dx = std.num.parse_f64(parts[3]) ?? 0.0
+        let dy = std.num.parse_f64(parts[4]) ?? 0.0
+        if g.id != id.to_u32() || g.cluster != cluster.to_u32() || !near(g.advance, advance.to_f32(), 0.01) || !near(g.dx, dx.to_f32(), 0.01) || !near(g.dy, dy.to_f32(), 0.01) {
+            std.test.fail_msg("$name $text glyph $i: ${show_glyph(g)}, not ${fields[i]}")
+        }
+    }
+}
+
+test "Arabic contextual forms and RTL glyphs are HarfBuzz's" {
+    provide { std.sys.SystemFs } {
+        let arabic = "noto-naskh-arabic-regular.ttf"
+        check_directed(arabic, "ببب", true, "36:2:817:0:0 37:1:292:0:0 38:0:275:0:0")?
+        check_directed(arabic, "باب", true, "35:2:772:0:0 4:1:253:0:0 38:0:275:0:0")?
+        check_directed(arabic, "محمد", true, "182:3:474:0:0 487:2:413:0:0 139:1:666:0:0 488:0:456:0:0")?
+        check_directed(arabic, "سلام", true, "485:3:489:0:0 1576:2:0:0:0 450:1:610:0:0 250:0:658:0:0")?
+        check_directed(arabic, "بََب", true, "36:3:817:0:0 1426:0:0:46:260 1426:0:0:59:126 38:0:275:0:0")?
+        check_directed(arabic, "ب\u{200c}ب", true, "35:2:772:0:0 1374:1:0:0:0 35:0:772:0:0")?
+        check_directed(arabic, "ب\u{200d}ب", true, "36:2:817:0:0 1374:0:0:0:0 38:0:275:0:0")?
+        check_directed(arabic, "ب\u{640}ب", true, "36:2:817:0:0 736:1:210:0:0 38:0:275:0:0")?
+    }
+}
+
+test "Hebrew marks and kerning are HarfBuzz's in RTL" {
+    provide { std.sys.SystemFs } {
+        let hebrew = "noto-sans-hebrew-regular.ttf"
+        check_directed(hebrew, "שלום", true, "23:3:684:0:0 124:2:291:-10:0 55:1:522:0:0 96:0:730:0:0")?
+        check_directed(hebrew, "בּ", true, "15:0:0:126:0 12:0:572:0:0")?
+        check_directed(hebrew, "בָ", true, "79:0:0:134:0 12:0:572:0:0")?
+        check_directed(hebrew, "שָׁ", true, "79:0:0:227:0 100:0:0:539:0 96:0:730:0:0")?
+        check_directed(hebrew, "בּב", true, "12:2:572:0:0 15:0:0:126:0 12:0:572:0:0")?
+    }
+}
+
 /// Shapes a text that reaches every lookup with a copy of the font damaged from byte `from` on, `rounds` times, and
 /// returns how many glyphs came out in total.
 priv fn shape_damaged(f: Font, tag: [u8], rounds: u32, seed: u32) -> u64 {

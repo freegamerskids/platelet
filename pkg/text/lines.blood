@@ -311,3 +311,88 @@ pub fn Paragraph.place(p: Paragraph, line: Line, left: f32, baseline: f32, mut g
     for g in tail.glyphs { runs[last].glyphs.push(Placed { glyph: g.glyph, x: from + g.x, y: g.y }) }
     runs[last].width = from + tail.width
 }
+
+/// A contiguous visual block of one item and direction.
+@derive(Copy)
+priv struct Visual {
+    start: u32
+    end: u32
+    item: u64
+    rtl: bool
+    /// Directed shaping batch shared by every glyph in this block.
+    batch: u32
+    /// First visible glyph's origin within that batch.
+    origin: f32
+}
+
+/// The directed shaping batch that owns logical character `index`.
+priv fn glyph_batch(p: Paragraph, index: u32) -> u32 {
+    if index.to_u64() < p.batches.len() { p.batches[index.to_u64()] } else { 0 }
+}
+
+/// Places a bidi line in visual order. Logical advances still determine its width and wrapping;
+/// only the order of these blocks and their glyphs changes here.
+pub fn Paragraph.place_bidi(p: Paragraph, line: Line, left: f32, baseline: f32, mut runs: Vec<Run>) {
+    let indices = visual_indices(p.levels.view_of(), line.start, line.end)
+    let blocks: Vec<Visual> = []
+    for index in indices {
+        let item = p.item_at(index)
+        let rtl = p.levels[index.to_u64()] & 1 != 0
+        let batch = glyph_batch(p, index)
+        if blocks.len() > 0 {
+            let last = blocks.len() - 1
+            if blocks[last].item == item && blocks[last].rtl == rtl && blocks[last].batch == batch && (blocks[last].end == index || blocks[last].start == index + 1) {
+                blocks[last].start = std.num.min(blocks[last].start, index)
+                blocks[last].end = std.num.max(blocks[last].end, index + 1)
+                continue
+            }
+        }
+        blocks.push(Visual { start: index, end: index + 1, item, rtl, batch, origin: 0.0 })
+    }
+    // `visual` is cumulative within a batch, so rebase it to each block's first visible glyph.
+    for block in mut blocks {
+        let found = false
+        for g in p.glyphs {
+            if g.item != block.item.to_u32() || g.batch != block.batch || g.char < block.start || g.char >= block.end { continue }
+            if !found { block.origin = g.visual; found = true }
+        }
+    }
+    // Tab stops are logical-line properties, independent of visual block order.
+    let shifts: Vec<f32> = Vec.filled((line.end - line.start + 1).to_u64(), 0.0)
+    let pen = Pen { from: line.start, x: 0.0 }
+    for i in line.start..line.end + 1 {
+        shifts[i - line.start] = (pen.at(p, i) - (p.pos[i] - p.pos[line.start])).to_f32()
+        if i < line.end && p.flags[i.to_u64()] & TAB != 0 { pen.tab(p, i) }
+    }
+    let base = if line.start.to_u64() < p.base.len() { p.base[line.start.to_u64()] } else { 0 }
+    let rtl = if p.direction is .Auto { base & 1 != 0 } else { p.direction is .Rtl }
+    let tail_width = if line.tail == NONE { 0.0 } else { p.tails[line.tail].width }
+    // An RTL tail occupies the visual left edge and is emitted before the text blocks.
+    if rtl && line.tail != NONE {
+        let tail = p.tails[line.tail]
+        let item = p.items[line.tail_item]
+        runs.push(Run { face: tail.face, node: item.node, size: item.size, weight: item.weight, x: left, baseline, width: tail.width, glyphs: tail.glyphs.clone() })
+    }
+    let x: f32 = left + if rtl { tail_width } else { 0.0 }
+    for block in blocks {
+        let item = p.items[block.item]
+        // Logical widths include truncation and tab expansion, and stay identical to measurement.
+        let width = (p.pos[block.end] - p.pos[block.start] + shifts[block.end - line.start].to_f64() - shifts[block.start - line.start].to_f64()).to_f32()
+        if item.face != NONE {
+            let run = Run { face: item.face, node: item.node, size: item.size, weight: item.weight, x, baseline, width, glyphs: [] }
+            for g in p.glyphs {
+                if g.item != block.item.to_u32() || g.batch != block.batch || g.char < block.start || g.char >= block.end { continue }
+                // The font already returned visual-order glyphs and origins. L2 ordered the blocks,
+                // so no second reversal or mirroring is applied here.
+                let local_shift = shifts[g.char - line.start] - shifts[block.start - line.start]
+                run.glyphs.push(Placed { glyph: g.glyph, x: g.visual - block.origin + g.dx + local_shift, y: g.y })
+            }
+            if run.glyphs.len() > 0 || run.width > 0.0 { runs.push(move run) }
+        }
+        x += width
+    }
+    if line.tail == NONE || rtl { return }
+    let tail = p.tails[line.tail]
+    let item = p.items[line.tail_item]
+    runs.push(Run { face: tail.face, node: item.node, size: item.size, weight: item.weight, x, baseline, width: tail.width, glyphs: tail.glyphs.clone() })
+}

@@ -91,8 +91,9 @@ const renderer = new Renderer(wasm)
 - **Fonts:** `renderer.addFont({ name, data })` registers a font. Register multiple subsets under the same name. The package does not include a default font or read system fonts.
 - **Fallback:** `renderer.missing(node)` lists uncovered characters. `await renderWithFallback(renderer, node, options, loadFonts)` from `platelet` calls your async `loadFonts(characters)` for new missing characters. Return an array of fonts. Loaded fonts persist.
 - **Images:** Supply JPEG, PNG, GIF or WebP bytes as `Uint8Array` or `ArrayBuffer`. Only the first animation frame is drawn. Missing or unreadable images are omitted. Do not mutate font or image bytes after passing them in.
-- **CSS:** Supports a subset including block, flex and grid layout, absolute positioning, CSS variables, gradients, borders, shadows and clipping. `renderer.setCss(css)` replaces the stylesheet; `renderer.ignored()` reports skipped declarations.
-- **Errors:** Catch `PlateletError` from `platelet` and inspect `error.code`. Right-to-left layout, inline SVG, raw HTML and async or class components are unsupported. Resolve data before rendering. HTML strings are text, not markup.
+- **CSS:** Supports a subset including block, flex and grid layout, absolute positioning, CSS variables, gradients, borders, shadows and clipping. `renderer.setCss(css)` replaces the stylesheet; `renderer.ignored()` reports skipped declarations. `direction: ltr|rtl` is inherited and controls bidi base direction and `start`/`end` alignment.
+- **Bidirectional text:** Hebrew and Arabic are supported, including mixed LTR/RTL runs, numbers, punctuation, wrapping and ellipsis. This is bounded implicit bidi support, not full UAX #9: explicit embeddings, overrides and isolates, CSS `unicode-bidi`, and other RTL scripts are rejected with `right_to_left`. Arabic joining data covers U+0600–U+08FF; Arabic fallback shaping, `stch`, and Syriac-specific forms are unsupported.
+- **Errors:** Catch `PlateletError` from `platelet` and inspect `error.code`. Inline SVG, raw HTML and async or class components are unsupported. Resolve data before rendering. HTML strings are text, not markup.
 
 ## Building from source
 

@@ -32,16 +32,25 @@ test('a tree over the node limit is not reported as having full font coverage', 
   expect(renderer.missing(<div />)).toEqual([])
 })
 
-test('a right-to-left request fails explicitly without breaking later text rendering', () => {
+test('supported RTL renders, while explicit controls and unsupported scripts fail without breaking later renders', () => {
   const renderer = new Renderer(wasm)
-  renderer.addFont({ name: 'Inter', data: file('fonts/inter-latin-wght-normal.woff2') })
-  const draw = (label: string) => renderer.render(<div style={{ fontFamily: 'Inter' }}>{label}</div>, { width: 120, height: 40, format: 'raw' })
-  try {
-    draw('مرحبا')
-    throw Error('right-to-left text was silently accepted')
-  } catch (error) {
-    expect(error).toBeInstanceOf(PlateletError)
-    expect((error as PlateletError).code).toBe('right_to_left')
+  renderer.addFont({ name: 'Noto Sans Hebrew', data: file('fonts/noto-sans-hebrew-regular.ttf') })
+  renderer.addFont({ name: 'Noto Naskh Arabic', data: file('fonts/noto-naskh-arabic-regular.ttf') })
+  const draw = (label: string, direction?: 'ltr' | 'rtl') => renderer.render(
+    <div style={{ fontFamily: 'Noto Sans Hebrew, Noto Naskh Arabic', direction, width: 120, height: 40 }}>{label}</div>,
+    { width: 120, height: 40, format: 'raw' },
+  )
+  for (const label of ['שלום', 'مرحبا']) {
+    expect(draw(label).some((byte, i) => i % 4 === 3 && byte !== 0)).toBe(true)
+    expect(draw(label, 'rtl')).not.toEqual(draw(label, 'ltr'))
+  }
+  for (const label of ['a\u202Eb', '\u0710']) {
+    expect(() => draw(label)).toThrow(PlateletError)
+    try {
+      draw(label)
+    } catch (error) {
+      expect((error as PlateletError).code).toBe('right_to_left')
+    }
   }
   expect(draw('Hello').some((byte, i) => i % 4 === 3 && byte !== 0)).toBe(true)
 })

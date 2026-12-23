@@ -41,6 +41,8 @@ priv struct Slot {
     /// `serial << 8 | component` of the ligature this is, or of the one it was matched within, so that a mark finds
     /// its component.
     lig: u32
+    /// Joining features that apply to this character. Other features apply to every glyph.
+    joining: u32
 }
 
 @derive(Copy)
@@ -67,6 +69,15 @@ priv struct Tables {
 @derive(Copy)
 priv struct Subtable { kind: u32, at: u64, first: u32, last: u32 }
 
+/// One feature lookup and the positional-form mask that gates it.
+@derive(Copy)
+priv struct Lookup {
+    order: u32
+    index: u32
+    form: u32
+    stop_at_joiner: bool
+}
+
 /// `slots` is one buffer with a gap: glyphs before `out` are done, those from `next` on are still to do. Rules look
 /// back in the first part and ahead in the second, so a substitution never shifts the rest of the text. `GPOS` keeps
 /// the gap closed, and `places` parallel to `slots`.
@@ -91,6 +102,10 @@ priv struct Shaper {
     base_until: u64
     /// Of the regions in `GDEF`'s variation store; empty at the default weight.
     scalars: Vec<f32>
+    /// The positional form lookup being applied, 0 for every other feature.
+    joining: u32
+    /// Whether glyph advances run right to left during mark settlement.
+    rtl: bool
 }
 
 /// Where an offset at `at`, relative to `base`, points.
@@ -213,6 +228,10 @@ priv fn in_mark_set(x: Tables, set: u32, glyph: u32) -> bool {
     offset != 0 && coverage_index(x.gdef, x.mark_sets + offset.to_u64(), glyph) != NOT_FOUND
 }
 
+/// Whether a positional-form lookup covers this glyph. Other lookups cover every glyph.
+@inline
+priv fn form_applies(s: Shaper, slot: Slot) -> bool { s.joining == 0 || slot.joining != NO_FORM && slot.joining & s.joining != 0 }
+
 /// `.Maybe` is for invisible characters: matched if a rule names them, else passed over.
 @derive(Copy, Eq)
 priv enum Counts { No, Maybe, Yes }
@@ -220,7 +239,7 @@ priv enum Counts { No, Maybe, Yes }
 /// Whether the glyph takes part in matching; `around` for glyphs before and after a rule's input.
 @inline
 priv fn counts(s: Shaper, x: Tables, slot: Slot, flag: u32, around: bool) -> Counts {
-    if is_ignored(x, slot, flag) { return .No }
+    if !form_applies(s, slot) || is_ignored(x, slot, flag) { return .No }
     if slot.props & IS_INVISIBLE == 0 { return .Yes }
     if slot.props & IS_NON_JOINER != 0 && !x.is_gpos && !around { return .Yes }
     if slot.props & IS_JOINER != 0 && !s.past_joiners && !around { return .Yes }
@@ -620,7 +639,7 @@ priv fn apply_lookup(mut s: Shaper, x: Tables, index: u32) {
     while s.next < s.slots.len() {
         let slot = s.slots[s.next]
         let applied = false
-        if !is_ignored(x, slot, s.flag) {
+        if form_applies(s, slot) && !is_ignored(x, slot, s.flag) {
             for i in 0..s.subtables.len() {
                 let sub = s.subtables[i]
                 if slot.id < sub.first || slot.id > sub.last { continue }
@@ -648,6 +667,15 @@ priv const LATN: u32 = 0x6c61746e
 priv const LIGATURE_FEATURES: u32 = 0x38
 /// Features whose lookups must stop at zero width joiners.
 priv const JOINER_FEATURES: u32 = 0x180
+/// Arabic positional forms, as bits of [[feature_bit]]. HarfBuzz applies these in this order, not feature-list order.
+priv const JOINING_FEATURES: u32 = 0x1e00
+priv const ISOLATED_FORM: u32 = 0x200
+priv const FINAL_FORM: u32 = 0x400
+priv const INITIAL_FORM: u32 = 0x800
+priv const MEDIAL_FORM: u32 = 0x1000
+priv const ALL_FORMS: u32 = 0x1e00
+/// No positional feature applies, as for transparent marks in HarfBuzz's Arabic shaper.
+priv const NO_FORM: u32 = 0x2000
 
 /// The bit of a feature that shaping applies, 0 for any other.
 priv fn feature_bit(tag: u32) -> u32 {
@@ -661,6 +689,10 @@ priv fn feature_bit(tag: u32) -> u32 {
         0x6b65726e => 0x40, // kern
         0x6d61726b => 0x80, // mark
         0x6d6b6d6b => 0x100, // mkmk
+        0x69736f6c => ISOLATED_FORM, // isol
+        0x66696e61 => FINAL_FORM, // fina
+        0x696e6974 => INITIAL_FORM, // init
+        0x6d656469 => MEDIAL_FORM, // medi
         _ => 0,
     }
 }
@@ -684,20 +716,18 @@ priv fn default_language(t: [u8], script: u32) -> u64 {
 /// Set in a collected lookup unless it goes before all others.
 priv const IN_ORDER: u32 = 0x2_0000
 
-/// Puts the lookups to apply, in order, in `out`: `IN_ORDER | index << 1`, with the lowest bit set if the lookup must
-/// stop at zero width joiners.
-priv fn collect_lookups(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut out: Vec<u32>) {
+/// Collects the script's lookups. `order` retains the original engine's feature/lookup ordering;
+/// `form` separately gates Arabic positional forms to the characters that need them.
+priv fn collect_lookups(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut out: Vec<Lookup>) {
     out.clear()
     let t = x.t
     let language = default_language(t, script)
     let list = child(t, 0, 6)
     if language == 0 || list == 0 { return }
-    let wanted: u32 = if ligatures { 0x1ff } else { 0x1ff ^ LIGATURE_FEATURES }
+    let wanted: u32 = (if ligatures { 0x1ff } else { 0x1ff ^ LIGATURE_FEATURES }) | if s.rtl { JOINING_FEATURES } else { 0 }
     let required = u16_at(t, language + 2)
     for i in 0..count_at(t, language + 4) + 1 {
         if !use_work(mut s, 1) { return }
-        // The required feature counts whatever its tag. As in HarfBuzz, its substitutions precede those of all others,
-        // unless it is one of them.
         let index = if i == 0 { required } else { u16_at(t, language + 4 + i * 2) }
         if index >= u16_at(t, list) { continue }
         let record = list + 2 + index.to_u64() * 6
@@ -710,20 +740,47 @@ priv fn collect_lookups(mut s: Shaper, x: Tables, script: u32, ligatures: bool, 
         if bit != 0 || x.is_gpos { bits |= IN_ORDER }
         for j in 0..count_at(t, feature + 2) {
             if !use_work(mut s, 1) { return }
-            out.push((u16_at(t, feature + 4 + j * 2) << 1) | bits)
+            let lookup = u16_at(t, feature + 4 + j * 2)
+            out.push(Lookup { order: (lookup << 1) | bits, index: lookup, form: bit & JOINING_FEATURES, stop_at_joiner: bits & 1 != 0 })
         }
     }
-    out.sort_unstable()
+    out.sort_unstable_by({ a, b => if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal } })
+    if s.rtl { order_joining(mut out) }
+}
+
+/// Stably orders adjacent positional-form entries without moving any other lookup.
+priv fn order_joining(mut out: Vec<Lookup>) {
+    for i in 1..out.len() {
+        if out[i].form == 0 { continue }
+        let j = i
+        while j > 0 && out[j - 1].form != 0 && join_rank(out[j - 1].form) > join_rank(out[j].form) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+/// The positional forms' application order, low value first.
+priv fn join_rank(bits: u32) -> u32 {
+    match bits {
+        ISOLATED_FORM => 0,
+        FINAL_FORM => 1,
+        MEDIAL_FORM => 2,
+        INITIAL_FORM => 3,
+        _ => 4,
+    }
 }
 
 /// Applies the script's lookups of one table.
-priv fn apply_table(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut lookups: Vec<u32>) {
+priv fn apply_table(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut lookups: Vec<Lookup>) {
     collect_lookups(mut s, x, script, ligatures, mut lookups)
     for i in 0..lookups.len() {
-        // The same lookup twice in a row is one lookup; the later entry is the stricter one.
-        if i + 1 < lookups.len() && lookups[i + 1] >> 1 == lookups[i] >> 1 { continue }
-        s.past_joiners = lookups[i] & 1 == 0
+        let lookup = lookups[i]
+        if i + 1 < lookups.len() && lookups[i + 1].order >> 1 == lookup.order >> 1 && lookups[i + 1].form == lookup.form { continue }
+        s.past_joiners = !lookup.stop_at_joiner
+        s.joining = lookup.form
         if !use_work(mut s, s.slots.len()) { return }
-        apply_lookup(mut s, x, (lookups[i] >> 1) & 0xffff)
+        apply_lookup(mut s, x, lookup.index)
     }
+    s.joining = 0
 }

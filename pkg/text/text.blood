@@ -30,6 +30,8 @@ pub struct Options {
     pub white_space: base.WhiteSpace
     pub word_break: base.WordBreak
     pub align: base.TextAlign
+    /// CSS direction, which determines the meaning of Start and End.
+    pub direction: base.TextDirection
     /// End a line that overflows with "…".
     pub ellipsis: bool
     /// Most lines to show, the last ending in "…" if there is more; 0 for no limit.
@@ -55,6 +57,13 @@ pub struct Paragraph {
     priv pos: Vec<f64>
     /// [[START]] and others, per character.
     priv flags: Vec<u8>
+    /// Resolved bidi levels; empty for a paragraph that needs no visual reordering.
+    priv levels: Vec<u8>
+    /// Resolved base level of each logical paragraph, including first-strong `.Auto` direction.
+    priv base: Vec<u8>
+    /// Directed shaping batch per logical character; 0 for characters without a batch.
+    priv batches: Vec<u32>
+    priv next_batch: u32
     priv tabs: Vec<u32>
     priv glyphs: Vec<Shaped>
     priv items: Vec<Item>
@@ -68,6 +77,7 @@ pub struct Paragraph {
     priv ellipsis: bool
     priv clamp: u32
     priv align: base.TextAlign
+    priv direction: base.TextDirection
 }
 
 pub struct Lines { pub size: base.Size, pub runs: Vec<Run>,
@@ -81,15 +91,23 @@ pub fn Paragraph.new(fonts: Fonts, families: [Vec<str>], text: [u8], spans: [Spa
     let source = Source.new(text, spans, options.white_space)
     let book = Book { chains: [], instances: [], looks: [] }
     let strut = book.look(fonts, families, options.strut)
+    let bidi = Bidi.with_direction(source.chars.view_of(), options.direction)
+    let bidi_needed = has_rtl(source.chars.view_of()) && bidi.supported
+    if bidi_needed {
+        for i in 0..source.chars.len() { source.chars[i] = mirrored(source.chars[i], bidi.levels[i]) }
+    }
     let p = Paragraph {
         min_width: 0.0, max_width: 0.0,
-        pos: [], flags: clusters(source.chars), tabs: [], glyphs: Vec.with_capacity(source.chars.len()),
+        pos: [], flags: clusters(source.chars),
+        levels: if bidi_needed { bidi.levels } else { [] }, base: if bidi_needed { bidi.base } else { [] },
+        batches: Vec.filled(source.chars.len(), 0), next_batch: 0,
+        tabs: [], glyphs: Vec.with_capacity(source.chars.len()),
         items: [], pieces: [], tails: [],
         strut: book.looks[strut].extent,
         wraps: options.white_space is .Normal | .PreWrap | .PreLine,
         hangs: !(options.white_space is .Pre),
         anywhere: options.word_break is .Anywhere,
-        ellipsis: options.ellipsis, clamp: options.clamp, align: options.align,
+        ellipsis: options.ellipsis, clamp: options.clamp, align: options.align, direction: options.direction,
     }
     p.itemize(source, spans, fonts, families, mut book)
     p.shape(source.chars, fonts, book)
@@ -125,14 +143,20 @@ pub fn Paragraph.lines(p: Paragraph, width: f32) -> Lines {
         if walk.count == 1 { out.baseline = baseline }
         // A line that is too long starts at the left whatever the alignment, as in CSS.
         let free = std.f32.max(room - w, 0.0)
+        let base = if line.start.to_u64() < p.base.len() { p.base[line.start.to_u64()] } else { 0 }
+        let rtl = if p.direction is .Auto { base & 1 != 0 } else { p.direction is .Rtl }
         let left = match p.align {
-            .Start => 0.0,
+            .Start => if rtl { free } else { 0.0 },
             .Left => 0.0,
             .Center => free / 2.0,
-            .End => free,
+            .End => if rtl { 0.0 } else { free },
             .Right => free,
         }
-        p.place(line, left, baseline, mut glyph, mut tab, mut out.runs)
+        if p.levels.len() == 0 {
+            p.place(line, left, baseline, mut glyph, mut tab, mut out.runs)
+        } else {
+            p.place_bidi(line, left, baseline, mut out.runs)
+        }
         out.size.w = std.f32.max(out.size.w, w)
         out.size.h += line.above + line.below
     }
@@ -171,3 +195,13 @@ priv fn clean(v: f32, lo: f32, hi: f32) -> f32 { if v >= lo { std.f32.min(v, hi)
 /// Widths that come out of adding up the same text can differ by rounding, so lines may be
 /// slightly wider than asked.
 priv fn limit_of(width: f32) -> f64 { clean(width, 0.0, std.f32.INFINITY).to_f64() + 0.01 }
+
+/// Whether any character belongs to a supported RTL script or direction mark.
+priv fn has_rtl(chars: [u32]) -> bool {
+    for c in chars {
+        if (c >= 0x590 && c <= 0x5ff) || (c >= 0x600 && c <= 0x6ff) || (c >= 0x750 && c <= 0x77f)
+            || (c >= 0x870 && c <= 0x89f) || (c >= 0x8a0 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff)
+            || (c >= 0xfe70 && c <= 0xfeff) || c == 0x200f || c == 0x61c { return true }
+    }
+    false
+}

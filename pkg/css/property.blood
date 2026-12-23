@@ -37,12 +37,12 @@ priv enum Prop {
     Margin(Side), Padding(Side), BorderWidth(Side), BorderStyle(Side), BorderColor(Side), Radius(Side), OverflowX, OverflowY,
     Direction, Wrap, Grow, Shrink, Basis, AlignItems, AlignSelf, AlignContent, JustifyContent, JustifyItems, JustifySelf,
     Order, RowGap, ColumnGap, Columns, Rows, AutoColumns, AutoRows, ColumnStart, ColumnEnd, RowStart, RowEnd,
-    FontFamily, FontSize, FontWeight, FontStyle, LetterSpacing, LineHeight, TextTransform, Color, TextAlign, WhiteSpace,
+    FontFamily, FontSize, FontWeight, FontStyle, LetterSpacing, LineHeight, TextTransform, Color, TextAlign, TextDirection, WhiteSpace,
     WordBreak, OverflowWrap, TextOverflow, LineClamp, BoxOrient, Decoration, BackgroundColor, BackgroundImage, BoxShadow,
     Opacity, ObjectFit,
 }
 
-priv const PROP_COUNT: u64 = 83
+priv const PROP_COUNT: u64 = 84
 
 /// A distinct index below [[PROP_COUNT]].
 priv fn slot(p: Prop) -> u64 {
@@ -97,24 +97,25 @@ priv fn slot(p: Prop) -> u64 {
         .TextTransform => 68,
         .Color => 69,
         .TextAlign => 70,
-        .WhiteSpace => 71,
-        .WordBreak => 72,
-        .OverflowWrap => 73,
-        .TextOverflow => 74,
-        .LineClamp => 75,
-        .BoxOrient => 76,
-        .Decoration => 77,
-        .BackgroundColor => 78,
-        .BackgroundImage => 79,
-        .BoxShadow => 80,
-        .Opacity => 81,
-        .ObjectFit => 82,
+        .TextDirection => 71,
+        .WhiteSpace => 72,
+        .WordBreak => 73,
+        .OverflowWrap => 74,
+        .TextOverflow => 75,
+        .LineClamp => 76,
+        .BoxOrient => 77,
+        .Decoration => 78,
+        .BackgroundColor => 79,
+        .BackgroundImage => 80,
+        .BoxShadow => 81,
+        .Opacity => 82,
+        .ObjectFit => 83,
     }
 }
 
 priv fn is_inherited(p: Prop) -> bool {
     p is .FontFamily | .FontSize | .FontWeight | .FontStyle | .LetterSpacing | .LineHeight | .TextTransform | .Color | .TextAlign |
-        .WhiteSpace | .WordBreak | .OverflowWrap
+        .TextDirection | .WhiteSpace | .WordBreak | .OverflowWrap
 }
 
 /// What a property name sets, and by which grammar.
@@ -221,7 +222,7 @@ priv fn find_property(name: [u8]) -> Option<Target> {
 
 /// In alphabetical order, for [[find_property]]. Text runs left to right and top to bottom, so the
 /// flow-relative names are aliases.
-priv const PROPERTIES: [(str, Target); 153] = [
+priv const PROPERTIES: [(str, Target); 154] = [
     ("-webkit-box-orient", .One(.BoxOrient)),
     ("-webkit-line-clamp", .One(.LineClamp)),
     ("align-content", .One(.AlignContent)),
@@ -276,6 +277,7 @@ priv const PROPERTIES: [(str, Target); 153] = [
     ("box-sizing", .One(.BoxSizing)),
     ("color", .One(.Color)),
     ("column-gap", .One(.ColumnGap)),
+    ("direction", .One(.TextDirection)),
     ("display", .One(.Display)),
     ("flex", .Flex),
     ("flex-basis", .One(.Basis)),

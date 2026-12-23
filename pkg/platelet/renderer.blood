@@ -96,7 +96,7 @@ pub fn Renderer.render(mut r: Renderer, wire: [u8], w: u32, h: u32, scale: f32, 
     let natural: Vec<base.Size> = Vec.with_capacity(tree.nodes.len())
     for n in tree.nodes {
         if n.kind == .Text {
-            if text.needs_bidi(tree.of(n.text)) { fail Error.RightToLeft }
+            if text.unsupported_bidi_text(tree.of(n.text)) { fail Error.RightToLeft }
             sources.push(.None)
         } else {
             sources.push(r.source_of(tree.of(n.src)))

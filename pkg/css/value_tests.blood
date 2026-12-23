@@ -6,6 +6,19 @@ priv fn color(value: str) -> base.Color fails { TreeError } { one("color:$value"
 /// Whether no declaration takes this value.
 priv fn refused(declaration: str) -> bool { ignored(".a{$declaration}") == [declaration.clone()] }
 
+test "text direction is inherited and independent of flex direction" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "direction:rtl;flex-direction:column")
+    let child = put(mut d, root, "span", "")
+    let styles = styled("", d)?
+    assert styles.of[0].text_direction == .Rtl
+    assert styles.of[0].direction == .Column
+    assert styles.of[1].text_direction == .Rtl
+    let ltr = one("direction:ltr;flex-direction:row-reverse")?
+    assert ltr.text_direction == .Ltr && ltr.direction == .RowReverse
+    assert refused("direction:row") && refused("direction:auto")
+}
+
 test "every unit becomes pixels or a share" {
     assert width("12.5px")? == len(12.5, 0.0) && width("25%")? == len(0.0, 0.25) && width("0")? == ZERO && width("auto")? == AUTO
     assert width("2em")? == len(32.0, 0.0) && width("2rem")? == len(32.0, 0.0) && width("12pt")? == len(16.0, 0.0)

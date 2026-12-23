@@ -299,6 +299,6 @@ function sameBytes(known: Uint8Array | undefined, data: Uint8Array): boolean {
 function renderError(status: number, width: number, height: number): PlateletError {
   if (status === 1) return new PlateletError('invalid_node', 'the module rejected the tree: it has more nodes than allowed')
   if (status === 2) return new PlateletError('too_large', `${width}×${height} pixels is too large`)
-  if (status === 3) return new PlateletError('right_to_left', "the text needs right-to-left layout, which isn't supported")
+  if (status === 3) return new PlateletError('right_to_left', 'the text uses explicit bidi controls or an unsupported RTL script')
   return new PlateletError('internal', `render: unknown status ${status}`)
 }

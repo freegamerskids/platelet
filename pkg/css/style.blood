@@ -102,6 +102,7 @@ pub struct Style {
     pub text: base.TextStyle
     pub color: base.Color
     pub align: base.TextAlign
+    pub text_direction: base.TextDirection
     pub white_space: base.WhiteSpace
     pub word_break: base.WordBreak
     pub ellipsis: bool

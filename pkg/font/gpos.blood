@@ -233,6 +233,7 @@ priv fn place_on_mark(mut s: Shaper, x: Tables, at: u64, mark: u64) -> bool {
 }
 
 /// Turns x offsets from the glyph a mark sits on into offsets from the mark's own place in the line.
+/// Backward text adds the intervening advances instead, as HarfBuzz's attachment propagation does.
 priv fn settle_marks(mut s: Shaper) {
     for i in 0..s.places.len() {
         let place = s.places[i]
@@ -240,7 +241,11 @@ priv fn settle_marks(mut s: Shaper) {
         let target = i - place.back.to_u64()
         if !use_work(mut s, place.back.to_u64()) { return }
         place.dx += s.places[target].dx
-        for j in target..i { place.dx -= s.places[j].advance }
+        if s.rtl {
+            for j in target + 1..i + 1 { place.dx += s.places[j].advance }
+        } else {
+            for j in target..i { place.dx -= s.places[j].advance }
+        }
         s.places[i] = place
     }
 }

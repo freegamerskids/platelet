@@ -39,7 +39,7 @@ priv fn initial() -> Draft {
             grow: 0.0, shrink: 1.0, basis: AUTO, align_items: .Normal, align_self: .Auto, align_content: .Normal, justify_content: .Normal,
             justify_items: .Normal, justify_self: .Auto, order: 0, row_gap: ZERO, column_gap: ZERO, columns: [], rows: [],
             auto_columns: .Auto, auto_rows: .Auto, column: Placement { start: 0, span: 1 }, row: Placement { start: 0, span: 1 },
-            text: NORMAL_TEXT, color: base.BLACK, align: .Start, white_space: .Normal, word_break: .Normal, ellipsis: false, line_clamp: 0,
+            text: NORMAL_TEXT, color: base.BLACK, align: .Start, text_direction: .Ltr, white_space: .Normal, word_break: .Normal, ellipsis: false, line_clamp: 0,
             decoration: .None, background: base.TRANSPARENT, gradients: [], shadows: [], opacity: 1.0, fit: .Fill,
         },
         kept: Kept {
@@ -54,6 +54,7 @@ priv fn inherit(mut d: Draft, style: Style, kept: Kept) {
     d.style.text = style.text
     d.style.color = style.color
     d.style.align = style.align
+    d.style.text_direction = style.text_direction
     d.style.white_space = style.white_space
     d.style.word_break = style.word_break
     d.kept.variables = kept.variables
@@ -230,6 +231,7 @@ priv fn set(mut d: Draft, prop: Prop, value: Value, tokens: Tokens, context: Con
         .TextTransform => if value is .Transform(transform) { d.style.text.transform = transform },
         .Color => d.style.color = color_of(value, tokens, context),
         .TextAlign => if value is .TextAlign(align) { d.style.align = align },
+        .TextDirection => if value is .TextDirection(direction) { d.style.text_direction = direction },
         .WhiteSpace => if value is .WhiteSpace(space) { d.style.white_space = space },
         .WordBreak => if value is .Break(word_break) { d.kept.word_break = word_break },
         .OverflowWrap => d.kept.break_anywhere = flag_of(value),
@@ -323,6 +325,7 @@ priv fn take(mut d: Draft, prop: Prop, from: Style, kept: Kept, mut shared: Shar
         .TextTransform => d.style.text.transform = from.text.transform,
         .Color => d.style.color = from.color,
         .TextAlign => d.style.align = from.align,
+        .TextDirection => d.style.text_direction = from.text_direction,
         .WhiteSpace => d.style.white_space = from.white_space,
         .WordBreak => d.kept.word_break = kept.word_break,
         .OverflowWrap => d.kept.break_anywhere = kept.break_anywhere,

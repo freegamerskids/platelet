@@ -30,7 +30,26 @@ pub struct Book { chains: Vec<Chain>, instances: Vec<Instance>, looks: Vec<Look>
 
 /// A glyph in pixels, `x` from the start of its character, `y` down.
 @derive(Copy)
-priv struct Shaped { glyph: u32, char: u32, x: f32, y: f32 }
+priv struct Shaped {
+    glyph: u32
+    char: u32
+    x: f32
+    y: f32
+    /// Advance in pixels, retained for visual reordering.
+    advance: f32
+    /// Offset from the glyph origin to its outline, without its logical advance.
+    dx: f32
+    /// Origin within the shaped run's visual output, in pixels.
+    visual: f32
+    /// Item that supplies face, node and style.
+    item: u32
+    /// Whether the font shaped this run right to left.
+    rtl: bool
+    /// Position in this batch's shaping output, for visual-order placement.
+    order: u32
+    /// Identifier of the directed shaping batch.
+    batch: u32
+}
 
 /// Characters with one face, style and node.
 @derive(Copy)
@@ -216,6 +235,9 @@ pub fn Paragraph.shape(mut p: Paragraph, chars: [u32], fonts: Fonts, book: Book)
         let f = fonts.faces[item.face].font
         for k in item.start..end {
             let c = chars[k]
+            if p.levels.len() > 0 && batch.chars.len() > 0 && p.levels[k.to_u64()] & 1 != p.levels[batch.from[0].to_u64()] & 1 {
+                p.shape_batch(mut batch, f, book.instances[at], item, mut advances)
+            }
             if c == '\n' || c == '\t' {
                 p.shape_batch(mut batch, f, book.instances[at], item, mut advances)
                 if c == '\t' {
@@ -293,20 +315,48 @@ pub fn Paragraph.shape_batch(mut p: Paragraph, mut b: Batch, f: font.Font, at: I
     let n = b.chars.len()
     if n == 0 { return }
     b.out.clear()
-    f.shape(b.chars, at.coords, item.spacing == 0.0, mut b.out)
-    let scale = scale_of(at.metrics, item.size)
-    let last: u64 = 0
-    for g in b.out {
-        // Glyphs stay in the order of the text, whatever the font does.
-        last = std.num.max<u64>(last, std.num.min<u64>(g.cluster.to_u64(), n - 1))
-        let k = b.from[last]
-        p.flags[k] |= DRAWN
-        p.glyphs.push(Shaped { glyph: g.id, char: k, x: advances[k] + g.dx * scale, y: 0.0 - g.dy * scale })
-        advances[k] += if b.ems[last] >= 0.0 { b.ems[last] * item.size } else { g.advance * scale }
+    if p.levels.len() == 0 {
+        f.shape(b.chars, at.coords, item.spacing == 0.0, mut b.out)
+        let scale = scale_of(at.metrics, item.size)
+        let last: u64 = 0
+        for g in b.out {
+            // Glyphs stay in the order of the text, whatever the font does.
+            last = std.num.max<u64>(last, std.num.min<u64>(g.cluster.to_u64(), n - 1))
+            let k = b.from[last]
+            p.flags[k] |= DRAWN
+            p.glyphs.push(Shaped { glyph: g.id, char: k, x: advances[k] + g.dx * scale, y: 0.0 - g.dy * scale, advance: g.advance * scale, dx: g.dx * scale, visual: 0.0, item: p.item_at(k).to_u32(), rtl: false, order: p.glyphs.len().to_u32(), batch: 0 })
+            advances[k] += if b.ems[last] >= 0.0 { b.ems[last] * item.size } else { g.advance * scale }
+        }
+    } else {
+        p.shape_bidi_batch(mut b, f, at, item, mut advances)
     }
     b.chars.clear()
     b.from.clear()
     b.ems.clear()
+}
+
+/// Shapes one directional batch. Logical advances are accumulated per cluster; visual origins
+/// remain those returned by the font and are used only by [[Paragraph.place_bidi]].
+priv fn Paragraph.shape_bidi_batch(mut p: Paragraph, mut b: Batch, f: font.Font, at: Instance, item: Item, mut advances: Vec<f32>) {
+    let n = b.chars.len()
+    let rtl = p.levels[b.from[0].to_u64()] & 1 != 0
+    f.shape_direction(b.chars, at.coords, item.spacing == 0.0, rtl, mut b.out)
+    let scale = scale_of(at.metrics, item.size)
+    p.next_batch += 1
+    let batch_index = p.next_batch
+    for i in 0..n { p.batches[b.from[i].to_u64()] = batch_index }
+    let cluster_advances: Vec<f32> = Vec.filled(n, 0.0)
+    let visual: f32 = 0.0
+    for g in b.out {
+        let at_char = std.num.min<u64>(g.cluster.to_u64(), n - 1)
+        let k = b.from[at_char]
+        let full = if b.ems[at_char] >= 0.0 { b.ems[at_char] * item.size } else { g.advance * scale }
+        cluster_advances[at_char] += full
+        p.flags[k] |= DRAWN
+        p.glyphs.push(Shaped { glyph: g.id, char: k, x: advances[k], y: 0.0 - g.dy * scale, advance: full, dx: g.dx * scale, visual, item: p.item_at(k).to_u32(), rtl, order: p.glyphs.len().to_u32(), batch: batch_index })
+        visual += full
+    }
+    for i in 0..n { advances[b.from[i].to_u64()] += cluster_advances[i] }
 }
 
 /// Makes the ellipses and hyphens that lines may end with.

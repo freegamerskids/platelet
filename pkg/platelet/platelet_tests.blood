@@ -89,3 +89,46 @@ test "what can't be drawn is refused" {
         r.render(fixture("cards/catalog.tree")?, 1200, 630, 1.0, .Png)?
     }
 }
+
+/// Appends a little-endian u32 to a wire tree.
+priv fn wire_u32(mut out: Vec<u8>, value: u32) {
+    for shift in [0u32, 8, 16, 24] { out.push((value >> shift).to_u8()) }
+}
+
+/// A root div and one text node, with no attributes or inline style.
+priv fn text_tree(text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = b"PLT1"
+    wire_u32(mut out, 2)
+    wire_u32(mut out, (bytes.len() + 3).to_u32())
+    // Root: element, no parent, empty tag/id/class/style/src.
+    wire_u32(mut out, 0)
+    wire_u32(mut out, std.u32.MAX)
+    for _ in 0..10u32 { wire_u32(mut out, 0) }
+    // Text: parent root, four empty attribute slices, then its contents.
+    wire_u32(mut out, 1)
+    wire_u32(mut out, 0)
+    for _ in 0..8u32 { wire_u32(mut out, 0) }
+    wire_u32(mut out, 3)
+    wire_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(b"div")
+    out.push_bytes(bytes)
+    out
+}
+
+test "supported RTL renders and unsupported bidi is refused" {
+    provide { std.sys.SystemFs } {
+        let r = Renderer.new()
+        r.add_font("Noto", fixture("fonts/noto-sans-hebrew-regular.ttf")?)?
+        r.add_font("Noto", fixture("fonts/noto-naskh-arabic-regular.ttf")?)?
+        r.set_sheet(b"div{font-family:Noto;font-size:20px;width:300px;height:100px}")
+        r.render(text_tree("שלום"), 300, 100, 1.0, .Raw)?
+        assert r.output.len() == 300 * 100 * 4
+        let nonzero = false
+        for b in r.output { if b != 0 { nonzero = true; break } }
+        assert nonzero
+        r.render(text_tree("سلام"), 300, 100, 1.0, .Raw)?
+        assert (try r.render(text_tree("a\u{202e}b"), 300, 100, 1.0, .Raw)) is .Err(.RightToLeft)
+        assert (try r.render(text_tree("\u{0710}"), 300, 100, 1.0, .Raw)) is .Err(.RightToLeft)
+    }
+}

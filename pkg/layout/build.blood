@@ -187,7 +187,7 @@ priv fn end_text(mut e: Engine, mut from: Source, tree: css.Tree, styles: css.St
             e.frames[child].isolated = false
             e.frames[child].paragraph = e.paragraphs.len().to_u32()
             let options = text.Options {
-                white_space: s.white_space, word_break: s.word_break, align: s.align
+                white_space: s.white_space, word_break: s.word_break, align: s.align, direction: s.text_direction
                 ellipsis: s.ellipsis && s.clip && s.white_space is .NoWrap | .Pre
                 clamp: if s.display == .LineClamp { s.line_clamp } else { 0 }, strut: s.text
             }

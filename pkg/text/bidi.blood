@@ -1,0 +1,329 @@
+/// Bounded implicit bidirectional layout for card text. Hebrew and Arabic are supported, with
+/// first-strong paragraphs, embedded runs, weak numbers, neutral/bracket resolution and L2 order.
+/// Explicit embeddings, overrides and isolates, and other RTL scripts, are rejected.
+namespace text
+
+priv const L: u8 = 0
+priv const R: u8 = 1
+priv const AL: u8 = 2
+priv const EN: u8 = 3
+priv const AN: u8 = 4
+priv const NSM: u8 = 5
+priv const CS: u8 = 6
+priv const ES: u8 = 7
+priv const ET: u8 = 8
+priv const ON: u8 = 9
+priv const WS: u8 = 10
+priv const B: u8 = 11
+priv const S: u8 = 12
+priv const BN: u8 = 13
+
+/// Resolved levels, their paragraph base levels, and the first paragraph's direction (0 LTR, 1 RTL).
+pub struct Bidi {
+    pub levels: Vec<u8>
+    pub base: Vec<u8>
+    pub paragraph: u8
+    pub supported: bool
+}
+
+/// Resolves implicit paragraphs with first-strong direction, for low-level bidi tests.
+pub fn Bidi.new(chars: [u32]) -> Bidi { Bidi.with_direction(chars, .Auto) }
+
+/// Resolves implicit paragraphs with the CSS base direction. `.Auto` uses first-strong per paragraph.
+pub fn Bidi.with_direction(chars: [u32], direction: base.TextDirection) -> Bidi {
+    let classes: Vec<u8> = Vec.with_capacity(chars.len())
+    let supported = true
+    for c in chars {
+        let class = bidi_class(c)
+        classes.push(class)
+        if is_explicit_control(c) || is_unsupported_rtl(c, class) { supported = false }
+    }
+    if !supported { return Bidi { levels: [], base: [], paragraph: 0, supported: false } }
+    let b = Bidi { levels: Vec.filled(chars.len(), 0), base: Vec.filled(chars.len(), 0), paragraph: 0, supported: true }
+    let start: u64 = 0
+    let first = true
+    for end in 0..chars.len() + 1 {
+        if end < chars.len() && classes[end] != B && chars[end] != '\n' { continue }
+        let paragraph = if direction is .Auto { paragraph_direction(classes, chars, start, end) } else if direction is .Rtl { 1 } else { 0 }
+        if first { b.paragraph = paragraph; first = false }
+        for i in start..end { b.levels[i] = paragraph; b.base[i] = paragraph }
+        resolve_run(mut b, chars, mut classes, start, end, paragraph)
+        start = end + 1
+    }
+    b
+}
+
+/// Whether the input uses explicit bidi controls or an RTL script outside Hebrew and Arabic.
+pub fn unsupported_bidi(chars: [u32]) -> bool { !Bidi.new(chars).supported }
+
+/// UTF-8 variant used by the renderer before layout.
+pub fn unsupported_bidi_text(text: [u8]) -> bool {
+    let decoded = std.text.from_utf8_lossy(text)
+    let chars: Vec<u32> = []
+    for c in decoded.chars() { let ch: u32 = c; chars.push(ch) }
+    unsupported_bidi(chars.view_of())
+}
+
+priv fn is_explicit_control(c: u32) -> bool { (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
+
+priv fn is_unsupported_rtl(c: u32, class: u8) -> bool {
+    if class != R && class != AL { return false }
+    if c == 0x200f || c == 0x61c { return false }
+    let hebrew = (c >= 0x590 && c <= 0x5ff) || (c >= 0xfb1d && c <= 0xfb4f)
+    let arabic = (c >= 0x600 && c <= 0x6ff) || (c >= 0x750 && c <= 0x77f) || (c >= 0x870 && c <= 0x89f) || (c >= 0x8a0 && c <= 0x8ff)
+        || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff)
+    !hebrew && !arabic
+}
+
+/// P2/P3, independently for each paragraph separated by B or a newline.
+priv fn paragraph_direction(classes: [u8], chars: [u32], start: u64, end: u64) -> u8 {
+    for i in start..end {
+        if classes[i] == L { return 0 }
+        if classes[i] == R || classes[i] == AL { return 1 }
+    }
+    0
+}
+
+/// W1-W7, N0-N2 and I1-I2 for one implicit paragraph. There are no explicit level runs here.
+priv fn resolve_run(mut b: Bidi, chars: [u32], mut classes: Vec<u8>, start: u64, end: u64, base: u8) {
+    if start == end { return }
+    let sos = base_direction(base)
+    let eos = sos
+    // W1: nonspacing marks take the preceding type, or sos at the paragraph start.
+    for i in start..end {
+        if classes[i] == NSM { classes[i] = if i == start { sos } else { classes[i - 1] } }
+    }
+    // W2: EN after AL becomes AN.
+    let last = sos
+    for i in start..end {
+        if classes[i] == EN && last == AL { classes[i] = AN }
+        if classes[i] == L || classes[i] == R || classes[i] == AL { last = classes[i] }
+    }
+    // W3, W4 and W5.
+    for i in start..end {
+        if classes[i] == AL { classes[i] = R }
+        let c = classes[i]
+        if (c == ES || c == CS) && i > start && i + 1 < end {
+            let before = classes[i - 1]
+            let after = classes[i + 1]
+            if c == ES && before == EN && after == EN || c == CS && before == after && (before == EN || before == AN) { classes[i] = before }
+        }
+    }
+    for i in start..end {
+        if classes[i] != ET { continue }
+        let first = i
+        while first > start && classes[first - 1] == ET { first -= 1 }
+        let last_et = i + 1
+        while last_et < end && classes[last_et] == ET { last_et += 1 }
+        if first > start && classes[first - 1] == EN || last_et < end && classes[last_et] == EN {
+            for k in first..last_et { classes[k] = EN }
+        }
+    }
+    // W6.
+    for i in start..end { if classes[i] == CS || classes[i] == ES || classes[i] == ET { classes[i] = ON } }
+    // W7: EN after L becomes L.
+    last = sos
+    for i in start..end {
+        if classes[i] == EN && last == L { classes[i] = L }
+        if classes[i] == L || classes[i] == R { last = classes[i] }
+    }
+    resolve_brackets(chars, mut classes, start, end, base, sos)
+    // N1/N2: neutrals take matching strong surroundings, otherwise the embedding direction.
+    let i = start
+    while i < end {
+        if !is_neutral(classes[i]) { i += 1; continue }
+        let first = i
+        while i < end && is_neutral(classes[i]) { i += 1 }
+        let before = if first == start { sos } else { number_direction(classes[first - 1]) }
+        let after = if i == end { eos } else { number_direction(classes[i]) }
+        let direction = if before == after { before } else { base_direction(base) }
+        for k in first..i { classes[k] = direction }
+    }
+    // I1/I2.
+    for i in start..end {
+        let level = b.levels[i]
+        let extra: u8 = if level & 1 == 0 {
+            if classes[i] == R { 1 } else if classes[i] == EN || classes[i] == AN { 2 } else { 0 }
+        } else if classes[i] == L || classes[i] == EN || classes[i] == AN { 1 } else { 0 }
+        b.levels[i] = level + extra
+    }
+}
+
+priv fn base_direction(base: u8) -> u8 { if base == 0 { L } else { R } }
+priv fn number_direction(class: u8) -> u8 { if class == L { L } else { R } }
+priv fn is_neutral(class: u8) -> bool { class == ON || class == WS || class == B || class == S || class == BN }
+
+/// N0 bracket pairs, processed in opening-bracket order. EN and AN count as R.
+priv fn resolve_brackets(chars: [u32], mut classes: Vec<u8>, start: u64, end: u64, base: u8, sos: u8) {
+    let stack: Vec<u64> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in start..end {
+        let kind = bracket_kind(chars[i])
+        if kind == 1 { stack.push(i); continue }
+        if kind != 2 || stack.len() == 0 { continue }
+        let open = stack.pop() ?? start
+        if bracket_partner(chars[open]) == chars[i] { pairs.push((open, i)) }
+    }
+    pairs.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    for pair in pairs {
+        let open = pair.0
+        let close = pair.1
+        let embedding = base_direction(base)
+        let opposite = if embedding == L { R } else { L }
+        let found: u8 = ON
+        for k in open + 1..close {
+            let c = classes[k]
+            if c == embedding || (c == EN || c == AN) && embedding == R { found = embedding; break }
+            if c == opposite { found = opposite }
+        }
+        if found == ON { continue }
+        let direction = found
+        if found == opposite {
+            direction = preceding_direction(classes, start, open, sos)
+        }
+        classes[open] = direction
+        classes[close] = direction
+        let k = close + 1
+        while k < end && bidi_class(chars[k]) == NSM { classes[k] = direction; k += 1 }
+    }
+}
+
+priv fn preceding_direction(classes: [u8], start: u64, open: u64, sos: u8) -> u8 {
+    let i = open
+    while i > start {
+        i -= 1
+        let c = classes[i]
+        if c == L || c == R || c == EN || c == AN { return number_direction(c) }
+    }
+    sos
+}
+
+/// Character-based mirroring for odd levels. Font-specific mirroring features are not implied.
+pub fn mirrored(c: u32, level: u8) -> u32 {
+    if level & 1 == 0 { return c }
+    let pair = bracket_pair(c)
+    if pair.1 != 0 { return pair.0 }
+    match c {
+        0x3c => 0x3e, 0x3e => 0x3c,
+        0x2264 => 0x2265, 0x2265 => 0x2264,
+        0x226a => 0x226b, 0x226b => 0x226a,
+        0x227a => 0x227b, 0x227b => 0x227a,
+        0x2283 => 0x2286, 0x2286 => 0x2283,
+        0x2285 => 0x2287, 0x2287 => 0x2285,
+        0x2208 => 0x220b, 0x220b => 0x2208,
+        0x220c => 0x220d, 0x220d => 0x220c,
+        0x2215 => 0x29f5, 0x29f5 => 0x2215,
+        0x2216 => 0x29f4, 0x29f4 => 0x2216,
+        0x22a2 => 0x22a3, 0x22a3 => 0x22a2,
+        0x22b0 => 0x22b1, 0x22b1 => 0x22b0,
+        0x22b2 => 0x22b3, 0x22b3 => 0x22b2,
+        0x22b4 => 0x22b5, 0x22b5 => 0x22b4,
+        0x22b6 => 0x22b7, 0x22b7 => 0x22b6,
+        0x22c9 => 0x22ca, 0x22ca => 0x22c9,
+        0x22cb => 0x22cc, 0x22cc => 0x22cb,
+        0x22f0 => 0x22f1, 0x22f1 => 0x22f0,
+        0x22f2 => 0x22fa, 0x22fa => 0x22f2,
+        0x22f3 => 0x22fb, 0x22fb => 0x22f3,
+        0x22f6 => 0x22fd, 0x22fd => 0x22f6,
+        0x22f7 => 0x22fe, 0x22fe => 0x22f7,
+        _ => c,
+    }
+}
+
+/// Bidi classes for the supported card repertoire. Unlisted letters are L; unlisted symbols ON.
+priv fn bidi_class(c: u32) -> u8 {
+    if c == '\n' || c == 0x2029 { return B }
+    if c == '\t' || c == 0xb || c == 0xc || c == 0x1f { return S }
+    if c == 0x200e { return L }
+    if c == 0x200f { return R }
+    if c == 0x61c { return AL }
+    if c == 0x200b || c == 0x200c || c == 0x200d || c == 0x2060 || c == 0xfeff { return BN }
+    if c == ' ' || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x205f || c == 0x3000 { return WS }
+    if c == 0xa0 || c == 0x202f { return CS }
+    if c >= '0' && c <= '9' || (c >= 0x6f0 && c <= 0x6f9) { return EN }
+    if c >= 0x660 && c <= 0x669 || c == 0x66b || c == 0x66c || (c >= 0x600 && c <= 0x605) || c == 0x6dd { return AN }
+    // Marks precede the script ranges that contain them.
+    if c >= 0x300 && std.text.char_width(std.text.Char(c)) == 0 { return NSM }
+    if c >= 0x590 && c <= 0x5ff || c >= 0xfb1d && c <= 0xfb4f { return R }
+    if c >= 0x600 && c <= 0x6ff || c >= 0x750 && c <= 0x77f || c >= 0x870 && c <= 0x89f || c >= 0x8a0 && c <= 0x8ff || c >= 0xfb50 && c <= 0xfdff || c >= 0xfe70 && c <= 0xfeff { return AL }
+    // Other RTL scripts are strong so the renderer can reject them explicitly.
+    if c >= 0x700 && c <= 0x74f || c >= 0x780 && c <= 0x86f || c >= 0x10800 && c <= 0x10fff || c >= 0x1e800 && c <= 0x1efff { return R }
+    if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0x80 && std.text.is_alphabetic(std.text.Char(c)) { return L }
+    if c == 0x2b || c == 0x2d || c == 0x2212 { return ES }
+    if c == 0x23 || c == 0x25 || (c >= 0xa2 && c <= 0xa5) || c == 0xb0 || c == 0xb1 || (c >= 0x2030 && c <= 0x2034) || (c >= 0x20a0 && c <= 0x20cf) { return ET }
+    if c == 0x3a || c == 0x2c || c == 0x2e || c == 0x2f || c == 0x60c || c == 0x2044 { return CS }
+    ON
+}
+
+priv fn bracket_kind(c: u32) -> u8 { bracket_pair(c).1 }
+priv fn bracket_partner(c: u32) -> u32 { bracket_pair(c).0 }
+priv fn bracket_pair(c: u32) -> (u32, u8) {
+    match c {
+        0x28 => (0x29, 1), 0x29 => (0x28, 2), 0x5b => (0x5d, 1), 0x5d => (0x5b, 2),
+        0x7b => (0x7d, 1), 0x7d => (0x7b, 2), 0xab => (0xbb, 1), 0xbb => (0xab, 2),
+        0x2039 => (0x203a, 1), 0x203a => (0x2039, 2), 0x2045 => (0x2046, 1), 0x2046 => (0x2045, 2),
+        0x207d => (0x207e, 1), 0x207e => (0x207d, 2), 0x208d => (0x208e, 1), 0x208e => (0x208d, 2),
+        0x2308 => (0x2309, 1), 0x2309 => (0x2308, 2), 0x230a => (0x230b, 1), 0x230b => (0x230a, 2),
+        0x2329 => (0x232a, 1), 0x232a => (0x2329, 2), 0x2768 => (0x2769, 1), 0x2769 => (0x2768, 2),
+        0x276a => (0x276b, 1), 0x276b => (0x276a, 2), 0x276c => (0x276d, 1), 0x276d => (0x276c, 2),
+        0x276e => (0x276f, 1), 0x276f => (0x276e, 2), 0x2770 => (0x2771, 1), 0x2771 => (0x2770, 2),
+        0x2772 => (0x2773, 1), 0x2773 => (0x2772, 2), 0x2774 => (0x2775, 1), 0x2775 => (0x2774, 2),
+        0x27c5 => (0x27c6, 1), 0x27c6 => (0x27c5, 2), 0x27e6 => (0x27e7, 1), 0x27e7 => (0x27e6, 2),
+        0x27e8 => (0x27e9, 1), 0x27e9 => (0x27e8, 2), 0x27ea => (0x27eb, 1), 0x27eb => (0x27ea, 2),
+        0x27ec => (0x27ed, 1), 0x27ed => (0x27ec, 2), 0x27ee => (0x27ef, 1), 0x27ef => (0x27ee, 2),
+        0x2985 => (0x2986, 1), 0x2986 => (0x2985, 2), 0x2987 => (0x2988, 1), 0x2988 => (0x2987, 2),
+        0x2989 => (0x298a, 1), 0x298a => (0x2989, 2), 0x298b => (0x298c, 1), 0x298c => (0x298b, 2),
+        0x298d => (0x298e, 1), 0x298e => (0x298d, 2), 0x298f => (0x2990, 1), 0x2990 => (0x298f, 2),
+        0x2991 => (0x2992, 1), 0x2992 => (0x2991, 2), 0x2993 => (0x2994, 1), 0x2994 => (0x2993, 2),
+        0x2995 => (0x2996, 1), 0x2996 => (0x2995, 2), 0x2997 => (0x2998, 1), 0x2998 => (0x2997, 2),
+        0x29d8 => (0x29d9, 1), 0x29d9 => (0x29d8, 2), 0x29da => (0x29db, 1), 0x29db => (0x29da, 2),
+        0x29fc => (0x29fd, 1), 0x29fd => (0x29fc, 2), 0x2e22 => (0x2e23, 1), 0x2e23 => (0x2e22, 2),
+        0x2e24 => (0x2e25, 1), 0x2e25 => (0x2e24, 2), 0x2e26 => (0x2e27, 1), 0x2e27 => (0x2e26, 2),
+        0x2e28 => (0x2e29, 1), 0x2e29 => (0x2e28, 2), 0x3008 => (0x3009, 1), 0x3009 => (0x3008, 2),
+        0x300a => (0x300b, 1), 0x300b => (0x300a, 2), 0x300c => (0x300d, 1), 0x300d => (0x300c, 2),
+        0x300e => (0x300f, 1), 0x300f => (0x300e, 2), 0x3010 => (0x3011, 1), 0x3011 => (0x3010, 2),
+        0x3014 => (0x3015, 1), 0x3015 => (0x3014, 2), 0x3016 => (0x3017, 1), 0x3017 => (0x3016, 2),
+        0x3018 => (0x3019, 1), 0x3019 => (0x3018, 2), 0x301a => (0x301b, 1), 0x301b => (0x301a, 2),
+        0xfd3e => (0xfd3f, 1), 0xfd3f => (0xfd3e, 2), 0xfe17 => (0xfe18, 1), 0xfe18 => (0xfe17, 2),
+        0xfe35 => (0xfe36, 1), 0xfe36 => (0xfe35, 2), 0xfe37 => (0xfe38, 1), 0xfe38 => (0xfe37, 2),
+        0xfe39 => (0xfe3a, 1), 0xfe3a => (0xfe39, 2), 0xfe3b => (0xfe3c, 1), 0xfe3c => (0xfe3b, 2),
+        0xfe3d => (0xfe3e, 1), 0xfe3e => (0xfe3d, 2), 0xfe3f => (0xfe40, 1), 0xfe40 => (0xfe3f, 2),
+        0xfe41 => (0xfe42, 1), 0xfe42 => (0xfe41, 2), 0xfe43 => (0xfe44, 1), 0xfe44 => (0xfe43, 2),
+        0xfe47 => (0xfe48, 1), 0xfe48 => (0xfe47, 2), 0xfe59 => (0xfe5a, 1), 0xfe5a => (0xfe59, 2),
+        0xfe5b => (0xfe5c, 1), 0xfe5c => (0xfe5b, 2), 0xfe5d => (0xfe5e, 1), 0xfe5e => (0xfe5d, 2),
+        0xff08 => (0xff09, 1), 0xff09 => (0xff08, 2), 0xff3b => (0xff3d, 1), 0xff3d => (0xff3b, 2),
+        0xff5b => (0xff5d, 1), 0xff5d => (0xff5b, 2), 0xff5f => (0xff60, 1), 0xff60 => (0xff5f, 2),
+        0xff62 => (0xff63, 1), 0xff63 => (0xff62, 2), _ => (c, 0),
+    }
+}
+
+/// L2 visual order of logical character indexes in `start..end`.
+pub fn visual_indices(levels: [u8], start: u32, end: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in start..end { out.push(i) }
+    let highest: u8 = 0
+    let lowest: u8 = 0xff
+    for i in start..end {
+        highest = std.num.max(highest, levels[i.to_u64()])
+        if levels[i.to_u64()] & 1 != 0 { lowest = std.num.min(lowest, levels[i.to_u64()]) }
+    }
+    if lowest == 0xff { return out }
+    let level = highest
+    while level >= lowest {
+        let i: u64 = 0
+        while i < out.len() {
+            if levels[out[i].to_u64()] < level { i += 1; continue }
+            let j = i + 1
+            while j < out.len() && levels[out[j].to_u64()] >= level { j += 1 }
+            reverse_range(mut out, i, j)
+            i = j
+        }
+        if level == 0 { break }
+        level -= 1
+    }
+    out
+}
+
+priv fn reverse_range<T>(mut values: Vec<T>, start: u64, end: u64) {
+    for i in 0..(end - start) / 2 { values.swap(start + i, end - 1 - i) }
+}

@@ -95,7 +95,7 @@ priv fn joins_lines(p: u32, c: u32) -> bool {
     p == 0x200b || c == 0x200b || (is_ideographic(p) && is_ideographic(c) && !is_hangul(p) && !is_hangul(c))
 }
 
-/// Whether `text` has right-to-left characters or controls, which this package can't lay out.
+/// Whether `text` has right-to-left characters or controls, used by the low-level bidi tests.
 pub fn needs_bidi(text: [u8]) -> bool {
     // Every such character starts with a byte from 0xD6 on.
     let possible = for b in text {

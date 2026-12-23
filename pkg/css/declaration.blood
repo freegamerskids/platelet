@@ -27,7 +27,7 @@ priv enum Value {
     Heavier, Lighter
     Flag(bool)
     Display(Box), Position(Position), Direction(Direction), Wrap(Wrap), Align(Align), Fit(Fit), Line(Line)
-    Transform(base.TextTransform), TextAlign(base.TextAlign), WhiteSpace(base.WhiteSpace), Break(base.WordBreak)
+    Transform(base.TextTransform), TextAlign(base.TextAlign), TextDirection(base.TextDirection), WhiteSpace(base.WhiteSpace), Break(base.WordBreak)
     Decoration(Decoration)
 }
 
@@ -651,6 +651,11 @@ priv fn Parser.longhand(mut p: Parser, prop: Prop) -> Value fails { Bad } {
             if p.word("left") { return .TextAlign(.Left) }
             if p.word("right") { return .TextAlign(.Right) }
             if p.word("center") { return .TextAlign(.Center) }
+            fail Bad {}
+        }
+        .TextDirection => {
+            if p.word("ltr") { return .TextDirection(.Ltr) }
+            if p.word("rtl") { return .TextDirection(.Rtl) }
             fail Bad {}
         }
         .WhiteSpace => {

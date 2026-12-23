@@ -57,7 +57,7 @@ pub fn c_missing(handle: u64, tree: [u8]) -> u32 {
     len
 }
 
-/// 0 ok, 1 bad tree, 2 too large, 3 needs right-to-left text.
+/// 0 ok, 1 bad tree, 2 too large, 3 explicit bidi controls or an unsupported RTL script.
 @export("platelet_render")
 pub fn c_render(handle: u64, tree: [u8], width: u32, height: u32, scale: f32, format: u32) -> u32 {
     let r = std.hot.box_take<Renderer>(handle)

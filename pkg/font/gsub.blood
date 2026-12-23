@@ -82,7 +82,7 @@ priv fn make_room(mut s: Shaper, n: u64) {
     if s.next - s.out >= n { return }
     let left = glyphs_left(s)
     let more = n + left / 4 + 8
-    let blank = Slot { id: 0, cluster: 0, props: 0, lig: 0 }
+    let blank = Slot { id: 0, cluster: 0, props: 0, lig: 0, joining: 0 }
     s.slots.reserve(more)
     for _ in 0..more { s.slots.push(blank) }
     s.slots.copy_within(s.next + more, s.next, left)
@@ -205,7 +205,7 @@ priv fn apply_backwards(mut s: Shaper, x: Tables) {
         s.out = at
         s.next = at
         let slot = s.slots[at]
-        if is_ignored(x, slot, s.flag) { continue }
+        if !form_applies(s, slot) || is_ignored(x, slot, s.flag) { continue }
         for i in 0..s.subtables.len() {
             let sub = s.subtables[i]
             if sub.kind != 8 || slot.id < sub.first || slot.id > sub.last { continue }

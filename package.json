@@ -1,6 +1,6 @@
 {
   "name": "platelet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Render JSX and CSS to PNG for Open Graph cards and embeds in Node.js, browsers and Cloudflare Workers.",
   "author": "freegamerskids",
   "repository": {

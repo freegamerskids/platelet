@@ -48,6 +48,10 @@ pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine }
 @derive(Copy, Eq, Show)
 pub enum TextAlign { Start, End, Left, Right, Center }
 
+/// The inline base direction, inherited independently of flex direction.
+@derive(Copy, Eq, Show)
+pub enum TextDirection { Auto, Ltr, Rtl }
+
 /// `.Anywhere` may break inside a word that doesn't fit; `.All` breaks between any two characters.
 @derive(Copy, Eq, Show)
 pub enum WordBreak { Normal, Anywhere, All }
