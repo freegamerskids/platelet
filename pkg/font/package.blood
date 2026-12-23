@@ -1,0 +1,8 @@
+/// TrueType fonts: WOFF2, variations, outlines and shaping.
+Package {
+    name: "font"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "base" }, Dep { name: "brotli", source: .Blood, caps: [] }]
+}

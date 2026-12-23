@@ -1,0 +1,282 @@
+namespace css
+
+priv fn width(value: str) -> Len fails { TreeError } { one("width:$value")?.width }
+priv fn color(value: str) -> base.Color fails { TreeError } { one("color:$value")?.color }
+
+/// Whether no declaration takes this value.
+priv fn refused(declaration: str) -> bool { ignored(".a{$declaration}") == [declaration.clone()] }
+
+test "every unit becomes pixels or a share" {
+    assert width("12.5px")? == len(12.5, 0.0) && width("25%")? == len(0.0, 0.25) && width("0")? == ZERO && width("auto")? == AUTO
+    assert width("2em")? == len(32.0, 0.0) && width("2rem")? == len(32.0, 0.0) && width("12pt")? == len(16.0, 0.0)
+    assert width("50vw")? == len(600.0, 0.0) && width("10vh")? == len(63.0, 0.0)
+    assert width("10vmin")? == len(63.0, 0.0) && width("10vmax")? == len(120.0, 0.0) && width("1in")? == len(96.0, 0.0)
+    assert refused("width:5") && refused("width:-5px") && refused("width:5ch") && refused("width:5px 6px") && refused("width:1deg")
+}
+
+test "calc adds pixels and percentages up" {
+    assert width("calc(100% - 20px)")? == len(-20.0, 1.0)
+    assert width("calc((100% - 2 * 24px) / 4 + 1em)")? == len(4.0, 0.25)
+    assert width("calc(1px + calc(2px * 3) - 4px)")? == len(3.0, 0.0)
+    assert width("calc(10px - 30px)")? == ZERO
+    assert left_is(one("left:calc(10px - 30px)")?, -20.0)
+    assert one("border-radius:calc(infinity * 1px)")?.radius.top == len(33_554_432.0, 0.0)
+    assert refused("width:calc(1px+2px)") && refused("width:calc(1px + 2)") && refused("width:calc(1px * 2px)") && refused("width:calc(2 / 1px)")
+    assert refused("width:calc(0)") && refused("width:calc()") && refused("width:calc(1px +)")
+}
+
+test "min, max and clamp compare what is comparable" {
+    assert width("min(10px, 1em, 20px)")? == len(10.0, 0.0) && width("max(10%, 20%)")? == len(0.0, 0.2)
+    assert width("clamp(10px, 5vw, 40px)")? == len(40.0, 0.0) && width("clamp(70px, 5vw, 40px)")? == len(70.0, 0.0)
+    assert width("calc(max(1px, 2px) * 3)")? == len(6.0, 0.0)
+    assert refused("width:min(10px, 50%)") && refused("width:clamp(1px, 2px)")
+}
+
+test "calc nested too deep is refused" {
+    let deep: str = ""
+    for _ in 0..5000u32 { deep.push("calc(") }
+    assert width("1px;width:${deep}2px")? == len(1.0, 0.0)
+    deep = ""
+    for _ in 0..20u32 { deep.push("(") }
+    let close: str = ""
+    for _ in 0..20u32 { close.push(")") }
+    assert width("calc(${deep}2px$close)")? == len(2.0, 0.0)
+}
+
+test "colors in hexadecimal and by name" {
+    assert color("#f80")? == rgb(255, 136, 0) && color("#F808")? == rgba(255, 136, 0, 136)
+    assert color("#336699")? == rgb(0x33, 0x66, 0x99) && color("#33669980")? == rgba(0x33, 0x66, 0x99, 0x80)
+    assert color("RebeccaPurple")? == rgb(0x66, 0x33, 0x99) && color("aliceblue")? == rgb(0xF0, 0xF8, 0xFF)
+    assert color("yellowgreen")? == rgb(0x9A, 0xCD, 0x32) && color("transparent")? == base.TRANSPARENT
+    assert refused("color:#12") && refused("color:#12345") && refused("color:#ggg") && refused("color:blurple")
+}
+
+test "color functions in both syntaxes" {
+    assert color("rgb(1, 2, 3)")? == rgb(1, 2, 3) && color("rgb(1 2 3 / 50%)")? == rgba(1, 2, 3, 128)
+    assert color("rgba(100%, 0%, 20%, .2)")? == rgba(255, 0, 51, 51) && color("rgb(300 -5 none)")? == rgb(255, 0, 0)
+    assert color("rgb(calc(10 * 5) 0 0)")? == rgb(50, 0, 0)
+    assert color("hsl(210, 50%, 40%)")? == rgb(51, 102, 153) && color("hsl(210deg 50% 40% / 1)")? == rgb(51, 102, 153)
+    assert color("hsla(-150 50 40)")? == rgb(51, 102, 153) && color("hsl(0.5turn 100% 50%)")? == rgb(0, 255, 255)
+    assert color("hwb(120 20% 40%)")? == rgb(51, 153, 51) && color("hwb(0 60% 60%)")? == rgb(128, 128, 128)
+    assert refused("color:rgb(1, 2 3)") && refused("color:rgb(1 2)") && refused("color:hwb(1, 2%, 3%)") && refused("color:rgb(1px 2 3)")
+}
+
+/// Expected values from the matrices in CSS Color 4, computed with NumPy.
+test "Oklab colors" {
+    assert color("oklch(0.7 0.15 250)")? == rgb(75, 163, 247) && color("oklch(70% 37.5% 250deg)")? == rgb(75, 163, 247)
+    assert color("oklch(62.796% 0.25768 29.234)")? == rgb(255, 0, 0) && color("oklch(.4 .12 300 / .5)")? == rgba(83, 52, 126, 128)
+    // Out of gamut: each channel is clamped.
+    assert color("oklch(0.8 0.4 150)")? == rgb(0, 249, 0)
+    assert color("oklab(0.6 -0.1 0.05)")? == rgb(67, 147, 96)
+}
+
+test "color-mix weighs, normalizes and premultiplies" {
+    assert color("color-mix(in srgb, red, blue)")? == rgb(128, 0, 128)
+    assert color("color-mix(in srgb, white 20%, black)")? == rgb(51, 51, 51) && color("color-mix(in srgb, white, black 80%)")? == rgb(51, 51, 51)
+    assert color("color-mix(in srgb, 30% white, black 90%)")? == rgb(64, 64, 64)
+    assert color("color-mix(in srgb, white 20%, white 20%)")? == rgba(255, 255, 255, 102)
+    assert color("color-mix(in srgb, red 40%, transparent)")? == rgba(255, 0, 0, 102)
+    assert color("color-mix(in oklab, red, blue)")? == rgb(140, 83, 162)
+    assert color("color-mix(in oklab, red 25%, rgb(0 0 255 / .5))")? == rgba(117, 81, 182, 159)
+    assert color("color-mix(in oklab, white 30%, black)")? == rgb(46, 46, 46)
+    assert refused("color:color-mix(in srgb, red 0%, blue 0%)") && refused("color:color-mix(in hsl, red, blue)") && refused("color:color-mix(red, blue)")
+}
+
+test "currentColor is the element's own color" {
+    let s = one("background:currentColor;color:#102030;border:1px solid;box-shadow:1px 1px currentcolor;background-image:linear-gradient(currentcolor,color-mix(in srgb,currentcolor,transparent))")?
+    let own = rgb(0x10, 0x20, 0x30)
+    assert s.border_color == Edges.all(own) && s.shadows[0].color == own
+    assert s.gradients == [Gradient.Linear { angle: 180.0, stops: [Stop { color: own, at: 0.0 }, Stop { color: rgba(0x10, 0x20, 0x30, 128), at: 1.0 }] }]
+    let t = one("color:red;background-color:color-mix(in srgb, currentcolor 20%, black)")?
+    assert t.background == rgb(51, 0, 0)
+}
+
+test "box shorthands set each side" {
+    let s = one("margin:1px 2px 3px;padding:4px 5%;inset:0 auto;border-radius:1px 2px 3px 4px;margin-inline:auto 9px;padding-block:7px")?
+    assert s.margin == Edges { top: len(1.0, 0.0), right: len(9.0, 0.0), bottom: len(3.0, 0.0), left: AUTO }
+    assert s.padding == Edges { top: len(7.0, 0.0), right: len(0.0, 0.05), bottom: len(7.0, 0.0), left: len(0.0, 0.05) }
+    assert s.inset == Edges { top: ZERO, right: AUTO, bottom: ZERO, left: AUTO }
+    assert s.radius == Edges { top: len(1.0, 0.0), right: len(2.0, 0.0), bottom: len(3.0, 0.0), left: len(4.0, 0.0) }
+    assert refused("margin:1px 2px 3px 4px 5px") && refused("padding:-1px") && refused("border-radius:1px / 2px") && refused("margin:")
+}
+
+test "borders need a style" {
+    let s = one("border:solid red;border-left:2px dashed #0f0;border-bottom-style:none;border-top-width:thin")?
+    assert s.border == Edges { top: 1.0, right: 3.0, bottom: 0.0, left: 2.0 }
+    assert s.border_color == Edges { top: rgb(255, 0, 0), right: rgb(255, 0, 0), bottom: rgb(255, 0, 0), left: rgb(0, 255, 0) }
+    assert one("border:4px red")?.border == Edges.all(0.0f32) && one("border-width:4px")?.border == Edges.all(0.0f32)
+    assert one("border:4px solid;border:none")?.border == Edges.all(0.0f32) && one("border:0 solid")?.border == Edges.all(0.0f32)
+    assert one("border-style:solid hidden;border-width:1px 2px")?.border == Edges { top: 1.0, right: 0.0, bottom: 1.0, left: 0.0 }
+    assert refused("border:1px 2px solid") && refused("border:10% solid") && refused("border:solid dashed")
+}
+
+priv fn flex(value: str) -> (f32, f32, Len) fails { TreeError } {
+    let s = one("flex:$value")?
+    (s.grow, s.shrink, s.basis)
+}
+
+test "flex fills in what is left out" {
+    assert flex("1")? == (1.0, 1.0, ZERO) && flex("none")? == (0.0, 0.0, AUTO) && flex("auto")? == (1.0, 1.0, AUTO)
+    assert flex("initial")? == (0.0, 1.0, AUTO) && flex("2 3 10%")? == (2.0, 3.0, len(0.0, 0.1)) && flex("10px")? == (1.0, 1.0, len(10.0, 0.0))
+    assert flex("1 1 0")? == (1.0, 1.0, ZERO) && flex("0 0 content")? == (0.0, 0.0, AUTO) && flex("10px 2")? == (2.0, 1.0, len(10.0, 0.0))
+    let s = one("flex-flow:wrap column-reverse;order:-2;gap:1px 2%")?
+    assert s.direction == Direction.ColumnReverse && s.wrap == Wrap.Wrap && s.order == -2 && s.row_gap == len(1.0, 0.0) && s.column_gap == len(0.0, 0.02)
+    assert refused("flex:1 2 3") && refused("flex:-1") && refused("order:1.5") && refused("flex-flow:row row")
+}
+
+test "alignment keywords" {
+    let s = one("place-items:center end;place-content:space-between;place-self:auto stretch")?
+    assert s.align_items == Align.Center && s.justify_items == Align.End && s.align_content == Align.SpaceBetween
+    assert s.justify_content == Align.SpaceBetween && s.align_self == Align.Auto && s.justify_self == Align.Stretch
+    assert one("align-items:flex-end")?.align_items == Align.End && one("justify-content:safe center")?.justify_content == Align.Center
+    let plain = one("")?
+    assert plain.align_items == Align.Normal && plain.align_self == Align.Auto && plain.justify_content == Align.Normal
+    assert refused("align-items:space-between") && refused("align-items:auto") && refused("align-content:left")
+}
+
+test "grid tracks" {
+    let s = one("grid-template-columns:repeat(2, 10px 1fr) minmax(0, 2fr) auto;grid-template-rows:minmax(auto, 1fr) 20% min-content;grid-auto-rows:2em;grid-auto-columns:max-content")?
+    assert s.columns == [.Fixed(len(10.0, 0.0)), .Fr(1.0), .Fixed(len(10.0, 0.0)), .Fr(1.0), .MinMax(ZERO, 2.0), .Auto]
+    assert s.rows == [.Fr(1.0), .Fixed(len(0.0, 0.2)), .MinContent]
+    assert s.auto_rows == Track.Fixed(len(32.0, 0.0)) && s.auto_columns == Track.MaxContent
+    let t = one("grid-template:1px / 2px 3px")?
+    assert t.rows.len() == 1 && t.columns.len() == 2
+    assert one("grid-template-columns:repeat(100000, 1px 2px)")?.columns.len() == 1000
+    assert refused("grid-template-columns:repeat(auto-fill, 10px)") && refused("grid-template-columns:minmax(1px, 2px)") && refused("grid-template-columns:repeat(0, 1px)")
+}
+
+/// `grid-column` in a grid with three columns.
+priv fn placed(value: str) -> (i32, u32) fails { TreeError } {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "display:grid;grid-template-columns:1fr 1fr 1fr")
+    let _ = put(mut d, root, "div", "grid-column:$value")
+    let styles = styled("", d)?
+    (styles.of[1].column.start, styles.of[1].column.span)
+}
+
+test "grid lines become a start and a span" {
+    assert placed("auto")? == (0, 1) && placed("2")? == (2, 1) && placed("2 / 4")? == (2, 2) && placed("4 / 2")? == (2, 2)
+    assert placed("span 2")? == (0, 2) && placed("2 / span 2")? == (2, 2) && placed("span 2 / 4")? == (2, 2) && placed("auto / 3")? == (2, 1)
+    // The last of four lines is -1.
+    assert placed("1 / -1")? == (1, 3) && placed("-2 / 1")? == (1, 2) && placed("-1")? == (-1, 1) && placed("span 2 / -1")? == (-3, 2)
+    assert placed("2 / 2")? == (2, 1) && placed("-3 / -1")? == (-3, 2) && placed("span 5 / 3")? == (1, 2) && placed("99999999 / span 99999999")? == (1000, 1000)
+    let s = one("grid-area:1 / 2 / 3 / span 4")?
+    assert s.row == Placement { start: 1, span: 2 } && s.column == Placement { start: 2, span: 4 }
+    assert refused("grid-column:0") && refused("grid-column:main") && refused("grid-area:1 /") && refused("grid-column:span 0")
+}
+
+priv fn stops(value: str) -> Vec<f32> fails { TreeError } {
+    let s = one("background:linear-gradient($value)")?
+    if s.gradients.len() == 0 { return [] }
+    match s.gradients[0] { .Linear { stops, .. } => [stop.at for stop in stops], .Radial { .. } => [] }
+}
+
+test "gradient stops are placed as in CSS Images" {
+    assert stops("red, blue")? == [0.0, 1.0] && stops("red, lime, blue")? == [0.0, 0.5, 1.0]
+    assert stops("red, lime 60%, blue, white")? == [0.0, 0.6, 0.8, 1.0]
+    // A stop is never before the one it follows, and one color may have two.
+    assert stops("red 50%, lime 20%, blue")? == [0.5, 0.5, 1.0] && stops("red 0% 25%, blue 25% 100%")? == [0.0, 0.25, 0.25, 1.0]
+    assert refused("background:linear-gradient(red)") && refused("background:linear-gradient(red, 10%)") && refused("background:linear-gradient(red 10px, blue)")
+}
+
+test "gradients are cut to the box" {
+    let s = one("background:linear-gradient(black -100%, white 100%)")?
+    assert s.gradients == [Gradient.Linear { angle: 180.0, stops: [Stop { color: rgb(128, 128, 128), at: 0.0 }, Stop { color: rgb(255, 255, 255), at: 1.0 }] }]
+    let t = one("background:linear-gradient(black, white 200%)")?
+    assert t.gradients == [Gradient.Linear { angle: 180.0, stops: [Stop { color: base.BLACK, at: 0.0 }, Stop { color: rgb(128, 128, 128), at: 1.0 }] }]
+    let u = one("background:linear-gradient(red 110%, blue 120%)")?
+    assert u.gradients == [Gradient.Linear { angle: 180.0, stops: [Stop { color: rgb(255, 0, 0), at: 0.0 }] }]
+}
+
+test "a hint bends the ramp" {
+    let s = one("background:linear-gradient(black, 25%, white)")?
+    let .Linear { stops, .. } = s.gradients[0] else { fail TreeError.Malformed }
+    // CSS Images: the mix at t is t^(ln 0.5 / ln 0.25) = sqrt(t), so half white at 25%.
+    assert stops.len() == 9
+    assert stops[2] == Stop { color: rgb(128, 128, 128), at: 0.25 } && stops[4].color == rgb(180, 180, 180)
+}
+
+priv fn angle(value: str) -> f32 fails { TreeError } {
+    let s = one("background-image:linear-gradient($value, red, blue)")?
+    match s.gradients[0] { .Linear { angle, .. } => angle, .Radial { .. } => -1.0 }
+}
+
+test "gradient directions" {
+    assert angle("to right")? == 90.0 && angle("to top left")? == 315.0 && angle("to left top")? == 315.0 && angle("to bottom")? == 180.0
+    assert angle("0.25turn")? == 90.0 && angle("-45deg")? == -45.0 && angle("0")? == 0.0 && near(angle("3.14159265rad")?, 180.0)
+    assert refused("background:linear-gradient(to left right, red, blue)") && refused("background:linear-gradient(45deg red, blue)")
+}
+
+/// Center and shape of a radial gradient.
+priv fn radial(value: str) -> (f32, f32, bool) fails { TreeError } {
+    let s = one("background:radial-gradient($value red, blue)")?
+    match s.gradients[0] { .Radial { x, y, circle, .. } => (x, y, circle), .Linear { .. } => (-1.0, -1.0, false) }
+}
+
+test "radial gradients" {
+    assert radial("")? == (0.5, 0.5, false) && radial("circle,")? == (0.5, 0.5, true) && radial("at top,")? == (0.5, 0.0, false)
+    assert radial("circle at 20% 30%,")? == (0.2, 0.3, true) && radial("at bottom left,")? == (0.0, 1.0, false)
+    assert radial("ellipse farthest-corner at right 25% bottom 0%,")? == (0.75, 1.0, false) && radial("at left,")? == (0.0, 0.5, false)
+    assert refused("background:radial-gradient(circle 40px, red, blue)") && refused("background:radial-gradient(at top 20%, red, blue)")
+}
+
+test "backgrounds keep what can be drawn" {
+    let s = one("background:linear-gradient(red, blue) center / cover no-repeat, radial-gradient(red, blue), #123")?
+    assert s.gradients.len() == 2 && s.gradients[0] is .Linear { .. } && s.background == rgb(0x11, 0x22, 0x33)
+    let t = one("background:url(x.png), linear-gradient(red, blue) red")?
+    assert t.gradients.len() == 1 && t.background == rgb(255, 0, 0)
+    assert refused("background:url(x.png) red") && refused("background-image:repeating-linear-gradient(red, blue 10%)")
+    assert one("background:red;background:none")?.background == base.TRANSPARENT
+    assert ignored(".a{background-size:cover;background-position:50% 20px;background-repeat:no-repeat}").is_empty()
+    assert refused("background-size:20px 20px") && refused("background:red, blue") && refused("background-clip:text")
+}
+
+test "shadows" {
+    let s = one("font-size:10px;box-shadow:0 1px 2px 3px rgba(0,0,0,.2), inset red -1em 0")?
+    assert s.shadows == [
+        Shadow { x: 0.0, y: 1.0, blur: 2.0, spread: 3.0, color: rgba(0, 0, 0, 51), inset: false },
+        Shadow { x: -10.0, y: 0.0, blur: 0.0, spread: 0.0, color: rgb(255, 0, 0), inset: true },
+    ]
+    assert one("box-shadow:1px 1px;box-shadow:none")?.shadows.is_empty()
+    assert refused("box-shadow:1px") && refused("box-shadow:1px 1px -1px") && refused("box-shadow:1px 1px red blue") && refused("box-shadow:1px red 1px")
+}
+
+test "keywords and numbers of the other properties" {
+    let s = one("position:fixed;overflow:hidden visible;box-sizing:border-box;aspect-ratio:16 / 8;opacity:50%;object-fit:scale-down;text-overflow:ellipsis;max-width:none;min-height:3px")?
+    assert s.position == Position.Absolute && s.clip && s.border_box && s.aspect_ratio == 2.0 && s.opacity == 0.5
+    assert s.fit == Fit.ScaleDown && s.ellipsis && s.max_width == AUTO && s.min_height == len(3.0, 0.0)
+    assert one("opacity:7")?.opacity == 1.0 && one("opacity:-1")?.opacity == 0.0 && one("aspect-ratio:auto 1.5")?.aspect_ratio == 1.5
+    assert one("aspect-ratio:1 / 0")?.aspect_ratio == 0.0 && one("aspect-ratio:auto")?.aspect_ratio == 0.0
+    assert one("overflow:visible")?.clip == false && one("overflow-y:auto")?.clip
+    assert one("text-decoration:underline")?.decoration == Decoration.Underline && one("text-decoration-line:line-through")?.decoration == Decoration.LineThrough
+    assert one("text-decoration:underline wavy red")?.decoration == Decoration.Underline
+    assert refused("text-decoration:underline wavy red") && refused("text-align:justify") && refused("position:sticky") && refused("display:table")
+}
+
+test "text properties" {
+    let s = one("white-space:pre-line;word-break:break-all;overflow-wrap:anywhere;text-align:right;text-transform:uppercase;letter-spacing:-.05em;font-style:oblique 10deg;font-size:20px")?
+    assert s.white_space == base.WhiteSpace.PreLine && s.word_break == base.WordBreak.All && s.align == base.TextAlign.Right
+    assert s.text.transform == base.TextTransform.Uppercase && s.text.letter_spacing == -1.0 && s.text.italic
+    assert one("word-wrap:break-word")?.word_break == base.WordBreak.Anywhere && one("word-break:break-word")?.word_break == base.WordBreak.Anywhere
+}
+
+test "the font shorthand" {
+    let d = new_doc()
+    let _ = put(mut d, ROOT, "div", "letter-spacing:1px;font-weight:900;font:italic 600 20px/1.5 Inter, 'Noto Sans', Times  New Roman")
+    let styles = styled("", d)?
+    let text = styles.of[0].text
+    assert text.size == 20.0 && text.weight == 600.0 && text.italic && text.line_height == 30.0 && text.letter_spacing == 1.0
+    assert styles.families[text.families] == ["Inter", "Noto Sans", "Times New Roman"]
+    let t = one("font-style:italic;font-weight:900;line-height:3;font:2em x")?
+    assert t.text.size == 32.0 && t.text.weight == 400.0 && !t.text.italic && t.text.line_height == -1.0
+    assert refused("font:20px") && refused("font:Inter 20px") && refused("font:italic Inter") && refused("font-family:1a") && refused("font:caption")
+}
+
+test "display, and clamped boxes" {
+    assert one("display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3")?.display == Display.LineClamp
+    assert one("display:-webkit-box")?.display == Display.Flex
+    let s = one("display:block;line-clamp:2")?
+    assert s.display == Display.Block && s.line_clamp == 2
+    assert one("display:inline-block")?.display == Display.InlineBlock && one("display:inline;position:absolute")?.display == Display.Block
+    assert refused("line-clamp:0") && refused("display:contents")
+}

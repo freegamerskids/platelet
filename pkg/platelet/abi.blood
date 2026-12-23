@@ -1,0 +1,78 @@
+/// WebAssembly exports, wrapped by `js/index.ts`. The host allocates inputs with the runtime's
+/// `blood_alloc` and frees them itself; the renderer lives behind the handle of `platelet_new`.
+namespace platelet
+
+@export("platelet_new")
+pub fn c_new() -> u64 { std.hot.box_new<Renderer>(Renderer.new()) }
+
+/// 0 ok, 1 malformed, 2 unsupported.
+@export("platelet_font")
+pub fn c_font(handle: u64, family: [u8], data: [u8]) -> u32 {
+    let name = std.text.from_utf8_slice(family) catch { std.Malformed { .. } => return 1 }
+    let r = std.hot.box_take<Renderer>(handle)
+    let code = try { r.add_font(name, data)?; 0u32 } catch { font.Error.Malformed => 1u32, font.Error.Unsupported => 2u32 }
+    std.hot.box_put<Renderer>(handle, move r)
+    code
+}
+
+@export("platelet_sheet")
+pub fn c_sheet(handle: u64, css: [u8]) -> u32 {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.set_sheet(css)
+    std.hot.box_put<Renderer>(handle, move r)
+    0
+}
+
+/// Puts what the stylesheet's parser skipped in the output; returns its length.
+@export("platelet_ignored")
+pub fn c_ignored(handle: u64) -> u32 {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.ignored()
+    let len = r.output.len().to_u32()
+    std.hot.box_put<Renderer>(handle, move r)
+    len
+}
+
+@export("platelet_image")
+pub fn c_image(handle: u64, src: [u8], data: [u8]) -> u32 {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.add_image(src, data)
+    std.hot.box_put<Renderer>(handle, move r)
+    0
+}
+
+@export("platelet_clear_images")
+pub fn c_clear_images(handle: u64) {
+    let r = std.hot.box_take<Renderer>(handle)
+    r.clear_images()
+    std.hot.box_put<Renderer>(handle, move r)
+}
+
+/// Puts missing characters in the output as u32s. Byte length, or u32::MAX for a bad tree.
+@export("platelet_missing")
+pub fn c_missing(handle: u64, tree: [u8]) -> u32 {
+    let r = std.hot.box_take<Renderer>(handle)
+    let len = if (try r.missing(tree)).is_ok() { r.output.len().to_u32() } else { std.u32.MAX }
+    std.hot.box_put<Renderer>(handle, move r)
+    len
+}
+
+/// 0 ok, 1 bad tree, 2 too large, 3 needs right-to-left text.
+@export("platelet_render")
+pub fn c_render(handle: u64, tree: [u8], width: u32, height: u32, scale: f32, format: u32) -> u32 {
+    let r = std.hot.box_take<Renderer>(handle)
+    let code = try { r.render(tree, width, height, scale, if format == 0 { .Png } else { .Raw })?; 0u32 } catch { Error.BadTree => 1u32, Error.TooLarge => 2u32, Error.RightToLeft => 3u32 }
+    std.hot.box_put<Renderer>(handle, move r)
+    code
+}
+
+@export("platelet_output_len")
+pub fn c_output_len(handle: u64) -> u32 { std.hot.with_box<Renderer, u32>(handle, { r => r.output.len().to_u32() }) }
+
+@export("platelet_output")
+pub fn c_output(handle: u64, mut out: [u8]) {
+    let r = std.hot.box_take<Renderer>(handle)
+    let n = std.num.min<u64>(out.len(), r.output.len())
+    let _ = std.slice.copy_bytes(mut out[0..n], r.output.view_of()[0..n])
+    std.hot.box_put<Renderer>(handle, move r)
+}

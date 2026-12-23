@@ -1,0 +1,117 @@
+/// Names and line metrics.
+namespace font
+
+/// Unicode for the upper half of Mac Roman.
+priv const MAC_ROMAN: [u16; 128] = [
+    0x00c4, 0x00c5, 0x00c7, 0x00c9, 0x00d1, 0x00d6, 0x00dc, 0x00e1, 0x00e0, 0x00e2, 0x00e4, 0x00e3, 0x00e5, 0x00e7, 0x00e9, 0x00e8,
+    0x00ea, 0x00eb, 0x00ed, 0x00ec, 0x00ee, 0x00ef, 0x00f1, 0x00f3, 0x00f2, 0x00f4, 0x00f6, 0x00f5, 0x00fa, 0x00f9, 0x00fb, 0x00fc,
+    0x2020, 0x00b0, 0x00a2, 0x00a3, 0x00a7, 0x2022, 0x00b6, 0x00df, 0x00ae, 0x00a9, 0x2122, 0x00b4, 0x00a8, 0x2260, 0x00c6, 0x00d8,
+    0x221e, 0x00b1, 0x2264, 0x2265, 0x00a5, 0x00b5, 0x2202, 0x2211, 0x220f, 0x03c0, 0x222b, 0x00aa, 0x00ba, 0x03a9, 0x00e6, 0x00f8,
+    0x00bf, 0x00a1, 0x00ac, 0x221a, 0x0192, 0x2248, 0x2206, 0x00ab, 0x00bb, 0x2026, 0x00a0, 0x00c0, 0x00c3, 0x00d5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201c, 0x201d, 0x2018, 0x2019, 0x00f7, 0x25ca, 0x00ff, 0x0178, 0x2044, 0x20ac, 0x2039, 0x203a, 0xfb01, 0xfb02,
+    0x2021, 0x00b7, 0x201a, 0x201e, 0x2030, 0x00c2, 0x00ca, 0x00c1, 0x00cb, 0x00c8, 0x00cd, 0x00ce, 0x00cf, 0x00cc, 0x00d3, 0x00d4,
+    0xf8ff, 0x00d2, 0x00da, 0x00db, 0x00d9, 0x0131, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9, 0x02da, 0x00b8, 0x02dd, 0x02db, 0x02c7,
+]
+
+/// The typographic family (name 16), or else the family (name 1), in English if possible.
+priv fn read_family(name: [u8]) -> str {
+    let best: u64 = 0
+    let rank: u32 = 0
+    for i in 0..u16_at(name, 2).to_u64() {
+        let record = 6 + i * 12
+        if record + 12 > name.len() { break }
+        let id = u16_at(name, record + 6)
+        if id != 1 && id != 16 { continue }
+        let platform = u16_at(name, record)
+        let encoding = u16_at(name, record + 2)
+        let language = u16_at(name, record + 4)
+        let score = if platform == 3 && (encoding <= 1 || encoding == 10) {
+            if language == 0x409 { 4u32 } else { 2u32 }
+        } else if platform == 0 {
+            3u32
+        } else if platform == 1 && encoding == 0 {
+            1u32
+        } else {
+            continue
+        }
+        if id == 16 { score += 4 }
+        if score > rank { rank = score; best = record }
+    }
+    let out = ""
+    if rank == 0 { return out }
+    let start = u16_at(name, 4).to_u64() + u16_at(name, best + 10).to_u64()
+    let end = std.num.min<u64>(start + u16_at(name, best + 8).to_u64(), name.len())
+    let at = start
+    if u16_at(name, best) == 1 {
+        while at < end {
+            let b = u8_at(name, at)
+            std.text.push_scalar(mut out, if b < 128 { b } else { MAC_ROMAN[(b - 128).to_u64()].to_u32() })
+            at += 1
+        }
+        return out
+    }
+    while at + 2 <= end {
+        let unit = u16_at(name, at)
+        at += 2
+        if unit & 0xf800 == 0xd800 {
+            let low = if at + 2 <= end { u16_at(name, at) } else { 0u32 }
+            if unit < 0xdc00 && low & 0xfc00 == 0xdc00 {
+                unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                at += 2
+            } else {
+                unit = 0xfffd
+            }
+        }
+        std.text.push_scalar(mut out, unit)
+    }
+    out
+}
+
+/// Like browsers: the typographic metrics if the font asks for them, else those of `hhea`, and for
+/// fonts that leave those at 0, the typographic or Windows ones.
+pub fn Font.metrics(f: Font, at: view Coords) -> Metrics {
+    let hhea = f.table(b"hhea")
+    let os2 = f.table(b"OS/2")
+    let post = f.table(b"post")
+    let mvar = f.table(b"MVAR")
+    let ascent = i16_at(hhea, 4)
+    let descent = i16_at(hhea, 6)
+    let gap = i16_at(hhea, 8)
+    let windows = false
+    if u16_at(os2, 62) & 0x80 != 0 || (ascent == 0 && descent == 0) {
+        let typo_ascent = i16_at(os2, 68)
+        let typo_descent = i16_at(os2, 70)
+        if typo_ascent != 0 || typo_descent != 0 {
+            ascent = typo_ascent
+            descent = typo_descent
+            gap = i16_at(os2, 72)
+        } else if ascent == 0 && descent == 0 {
+            windows = true
+            ascent = u16_at(os2, 74).to_i32()
+            descent = 0 - u16_at(os2, 76).to_i32()
+        }
+    }
+    Metrics {
+        units_per_em: f.units_per_em
+        ascent: ascent.to_f32() + metric_delta(mvar, if windows { b"hcla" } else { b"hasc" }, at)
+        // The Windows descent, and so its delta, is positive below the baseline.
+        descent: descent.to_f32() + (if windows { 0.0 - metric_delta(mvar, b"hcld", at) } else { metric_delta(mvar, b"hdsc", at) })
+        line_gap: gap.to_f32() + metric_delta(mvar, b"hlgp", at)
+        underline_position: i16_at(post, 8).to_f32() + metric_delta(mvar, b"undo", at)
+        underline_thickness: i16_at(post, 10).to_f32() + metric_delta(mvar, b"unds", at)
+    }
+}
+
+/// How `MVAR` changes the metric with this tag.
+priv fn metric_delta(mvar: [u8], tag: [u8], at: view Coords) -> f32 {
+    let size = u16_at(mvar, 6).to_u64()
+    if size < 8 { return 0.0 }
+    for i in 0..u16_at(mvar, 8).to_u64() {
+        let record = 12 + i * size
+        if record + 8 > mvar.len() { break }
+        if mvar[record..record + 4].eq(tag) {
+            return Font.item_delta(tail(mvar, u16_at(mvar, 10)), u16_at(mvar, record + 4), u16_at(mvar, record + 6), at)
+        }
+    }
+    0.0
+}

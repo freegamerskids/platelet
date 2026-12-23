@@ -1,0 +1,408 @@
+/// Exact coverage of rounded boxes, one pixel row at a time, and the clip built from them.
+///
+/// A box is the area between two sides, each a polyline that runs downwards. In a row, a side
+/// covers whatever is to its right; the box is the left side's area minus the right side's. Both
+/// are summed as signed areas, so shapes thinner than a pixel come out exact too.
+namespace raster
+
+/// A share of a pixel as a byte, in 64 steps. Nobody sees the at most 2/255 that this rounds, but
+/// with fewer colors along edges a PNG gets much smaller.
+@overflow(wrap) @inline(always)
+priv fn shade(v: f32) -> u8 {
+    let q = (std.f32.min(v, 1.0) * 63.0 + 0.5).to_u32()
+    ((q << 2) | (q >> 4)).to_u8()
+}
+
+/// Coordinates are limited to this, far off any canvas and still exact to a fraction of a pixel.
+priv const LIMIT: f32 = 1000000.0
+/// How far a flattened arc may be off, in pixels: about one step of coverage.
+priv const ARC_TOLERANCE: f32 = 0.005
+
+@derive(Copy)
+priv struct Extent { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+@derive(Copy)
+priv struct Corner { rx: f32, ry: f32 }
+
+@derive(Copy)
+priv struct Corners { tl: Corner, tr: Corner, br: Corner, bl: Corner }
+
+priv fn limited(v: f32) -> f32 { std.f32.min(std.f32.max(v, -LIMIT), LIMIT) }
+
+/// `v` if it's a positive number, else zero.
+priv fn positive(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, LIMIT) } else { 0.0 } }
+
+/// The edges of `r`, or none if it has a NaN or a negative size.
+priv fn edges(r: base.Rect) -> Option<Extent> {
+    if r.x.is_nan() || r.y.is_nan() || !(r.w >= 0.0) || !(r.h >= 0.0) { return .None }
+    // An infinite box may start at minus infinity, and the sum of both would be NaN.
+    let x1 = if r.w >= LIMIT * 2.0 { LIMIT } else { limited(r.x + r.w) }
+    let y1 = if r.h >= LIMIT * 2.0 { LIMIT } else { limited(r.y + r.h) }
+    .Some(Extent { x0: limited(r.x), y0: limited(r.y), x1, y1 })
+}
+
+/// [[edges]] of a box with an area.
+priv fn extent(r: base.Rect) -> Option<Extent> {
+    let .Some(e) = edges(r) else { return .None }
+    if e.x1 > e.x0 && e.y1 > e.y0 { .Some(e) } else { .None }
+}
+
+priv fn round_corner(r: f32) -> Corner { Corner { rx: r, ry: r } }
+
+/// The radii, scaled down together until neighbours fit next to each other, as CSS does.
+priv fn fit_radii(r: Radii, e: Extent) -> Corners {
+    let tl = positive(r.tl)
+    let tr = positive(r.tr)
+    let br = positive(r.br)
+    let bl = positive(r.bl)
+    let w = e.x1 - e.x0
+    let h = e.y1 - e.y0
+    let f: f32 = 1.0
+    if tl + tr > w { f = std.f32.min(f, w / (tl + tr)) }
+    if bl + br > w { f = std.f32.min(f, w / (bl + br)) }
+    if tl + bl > h { f = std.f32.min(f, h / (tl + bl)) }
+    if tr + br > h { f = std.f32.min(f, h / (tr + br)) }
+    Corners { tl: round_corner(tl * f), tr: round_corner(tr * f), br: round_corner(br * f), bl: round_corner(bl * f) }
+}
+
+/// A line going down: `ys` never decreases.
+priv struct Side {
+    xs: Vec<f32>
+    ys: Vec<f32>
+    /// The segment the current row starts in. Rows are asked for from top to bottom.
+    at: u64
+}
+
+priv fn new_side() -> Side { Side { xs: [], ys: [], at: 0 } }
+
+priv fn side_to(mut s: Side, x: f32, y: f32) {
+    let n = s.ys.len()
+    s.xs.push(x)
+    s.ys.push(if n > 0 { std.f32.max(s.ys[n - 1], y) } else { y })
+}
+
+priv fn arc_steps(c: Corner) -> u64 {
+    let r = std.f32.max(c.rx, c.ry)
+    if !(c.rx > 0.0 && c.ry > 0.0) { return 0 }
+    // A chord over the angle t is off by r * t^2 / 8 in its middle.
+    let steps = 1.5707964 / (8.0 * ARC_TOLERANCE / r).sqrt()
+    std.num.max<u64>(steps.ceil().to_u64(), 2)
+}
+
+/// The side of a rounded box at `edge`. `inward` is 1 for the left side and -1 for the right one.
+priv fn box_side(edge: f32, inward: f32, y0: f32, y1: f32, top: Corner, bottom: Corner) -> Side {
+    let s = new_side()
+    let n = arc_steps(top)
+    for i in 0..n {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / n.to_f32() * 1.5707964)
+        side_to(mut s, edge + inward * top.rx * (1.0 - sin), y0 + top.ry * (1.0 - cos))
+    }
+    side_to(mut s, edge, if n > 0 { y0 + top.ry } else { y0 })
+    let m = arc_steps(bottom)
+    if m > 0 { side_to(mut s, edge, y1 - bottom.ry) }
+    for i in 1..m {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / m.to_f32() * 1.5707964)
+        side_to(mut s, edge + inward * bottom.rx * (1.0 - cos), y1 - bottom.ry * (1.0 - sin))
+    }
+    side_to(mut s, if m > 0 { edge + inward * bottom.rx } else { edge }, y1)
+    s
+}
+
+/// Adds a piece of a line within one row to `acc`, whose running sum is the area to the right of
+/// it. The piece spans `x0` to `x1` (0 <= x0 <= x1 <= acc.len() - 2) and `d` rows, negative to
+/// take the area away.
+@overflow(wrap) @inline
+priv fn add_piece(mut acc: [f32], x0: f32, x1: f32, d: f32) {
+    let left = x0.floor()
+    let right = x1.ceil()
+    let i = left.to_u32().to_u64()
+    let j = right.to_u32().to_u64()
+    if j <= i + 1 {
+        let m = d * (0.5 * (x0 + x1) - left)
+        acc[i] += d - m
+        acc[i + 1] += m
+        return
+    }
+    let s = 1.0 / (x1 - x0)
+    let f0 = 1.0 - (x0 - left)
+    let f1 = x1 - right + 1.0
+    let first = 0.5 * s * f0 * f0
+    let last = 0.5 * s * f1 * f1
+    acc[i] += d * first
+    if j == i + 2 {
+        acc[i + 1] += d * (1.0 - first - last)
+    } else {
+        let second = s * (f0 + 0.5)
+        acc[i + 1] += d * (second - first)
+        for k in i + 2..j - 1 { acc[k] += d * s }
+        acc[j - 1] += d * (1.0 - second - (j - i - 3).to_f32() * s - last)
+    }
+    acc[j] += d * last
+}
+
+/// [[add_piece]] for a piece that may leave the row's `width` pixels on either side.
+priv fn add_clipped(mut acc: [f32], xa: f32, xb: f32, d: f32, width: f32) {
+    let lo = std.f32.min(xa, xb)
+    let hi = std.f32.max(xa, xb)
+    if hi <= 0.0 {
+        acc[0] += d
+    } else if lo >= width {
+        return
+    } else if lo >= 0.0 && hi <= width {
+        add_piece(mut acc, lo, hi, d)
+    } else {
+        let a = std.f32.max(lo, 0.0)
+        let b = std.f32.min(hi, width)
+        if lo < 0.0 { acc[0] += d * (-lo / (hi - lo)) }
+        add_piece(mut acc, a, b, d * ((b - a) / (hi - lo)))
+    }
+}
+
+/// Adds the part of a side in the row at `y` to `acc`, and returns the pixels it touches: before
+/// them it covers nothing, after them everything.
+priv fn side_row(mut s: Side, y: f32, sign: f32, width: f32, mut acc: [f32]) -> (u64, u64) {
+    let n = s.ys.len()
+    while s.at + 2 < n && s.ys[s.at + 1] <= y { s.at += 1 }
+    let lo = width
+    let hi: f32 = 0.0
+    let i = s.at
+    while i + 1 < n && s.ys[i] < y + 1.0 {
+        let y0 = s.ys[i]
+        let y1 = s.ys[i + 1]
+        let top = std.f32.max(y, y0)
+        let bottom = std.f32.min(y + 1.0, y1)
+        if bottom > top {
+            let x0 = s.xs[i]
+            let dx = s.xs[i + 1] - x0
+            let xa = x0 + dx * ((top - y0) / (y1 - y0))
+            let xb = x0 + dx * ((bottom - y0) / (y1 - y0))
+            add_clipped(mut acc, xa, xb, (bottom - top) * sign, width)
+            lo = std.f32.min(lo, std.f32.min(xa, xb))
+            hi = std.f32.max(hi, std.f32.max(xa, xb))
+        }
+        i += 1
+    }
+    (std.f32.max(lo, 0.0).floor().to_u64(), std.f32.min(hi, width).ceil().to_u64())
+}
+
+/// Which pixels of a row are covered: `a` to `d`, all of `b` to `c` fully. The coverage of the
+/// others is in a buffer beside it.
+@derive(Copy)
+priv struct Row { a: u64, b: u64, c: u64, d: u64 }
+
+priv const NOTHING: Row = Row { a: 0, b: 0, c: 0, d: 0 }
+
+/// A row without a fully covered part.
+priv fn partial(a: u64, d: u64) -> Row { Row { a, b: d, c: d, d } }
+
+/// A rounded box seen through a window of columns. Its rows count from the window's left edge.
+priv struct Shape {
+    left: Side
+    right: Side
+    y0: f32
+    y1: f32
+    /// Rows from here to `flat1` are all the same.
+    flat0: i32
+    flat1: i32
+    width: f32
+    /// The last row, if it was one of those.
+    held: bool
+    row: Row
+    acc: Vec<f32>
+    cov: Vec<u8>
+}
+
+priv fn new_shape(e: Extent, c: Corners, x0: i32, x1: i32) -> Shape {
+    let dx = x0.to_f32()
+    let width = (x1 - x0).to_u64()
+    Shape {
+        left: box_side(e.x0 - dx, 1.0, e.y0, e.y1, c.tl, c.bl),
+        right: box_side(e.x1 - dx, -1.0, e.y0, e.y1, c.tr, c.br),
+        y0: e.y0,
+        y1: e.y1,
+        flat0: (e.y0 + std.f32.max(c.tl.ry, c.tr.ry)).ceil().to_i32(),
+        flat1: (e.y1 - std.f32.max(c.bl.ry, c.br.ry)).floor().to_i32(),
+        width: width.to_f32(),
+        held: false,
+        row: NOTHING,
+        acc: Vec.filled(width + 2, 0.0f32),
+        cov: Vec.filled(width, 0u8),
+    }
+}
+
+/// Running sums of `acc` over `from..to` as bytes, on top of `sum`.
+@overflow(wrap)
+priv fn sum_bytes(acc: [f32], mut cov: [u8], from: u64, to: u64, sum: f32) -> f32 {
+    let v = sum
+    for i in from..to {
+        v += acc[i]
+        cov[i] = shade(v)
+    }
+    v
+}
+
+/// The row at `y`, with its coverage in `s.cov`. Ask for rows from top to bottom.
+priv fn shape_row(mut s: Shape, y: i32) -> Row {
+    let flat = y >= s.flat0 && y < s.flat1
+    if flat && s.held { return s.row }
+    let top = y.to_f32()
+    let height = std.f32.min(top + 1.0, s.y1) - std.f32.max(top, s.y0)
+    if !(height > 0.0) { return NOTHING }
+    let acc = s.acc.view_of_mut()
+    let cov = s.cov.view_of_mut()
+    let (a, b) = side_row(mut s.left, top, 1.0, s.width, mut acc)
+    let (c, d) = side_row(mut s.right, top, -1.0, s.width, mut acc)
+    let row = NOTHING
+    if a < d {
+        // Less than half a step of coverage is missing.
+        if height > 0.998 && b < c {
+            let sum = sum_bytes(acc, mut cov, a, b, 0.0)
+            let _ = sum_bytes(acc, mut cov, c, d, sum + acc[b])
+            row = Row { a, b, c, d }
+        } else {
+            let _ = sum_bytes(acc, mut cov, a, d, 0.0)
+            row = partial(a, d)
+        }
+    }
+    let from = std.num.min<u64>(a, c)
+    let to = std.num.max<u64>(b, d) + 2
+    if row.b < row.c {
+        std.slice.fill(mut acc[a..b + 2], 0.0)
+        std.slice.fill(mut acc[c..d + 2], 0.0)
+    } else {
+        std.slice.fill(mut acc[std.num.min<u64>(from, to)..to], 0.0)
+    }
+    s.held = flat
+    s.row = row
+    row
+}
+
+/// Writes the coverage of pixels `from..to` of a row out in full.
+priv fn expand(r: Row, src: [u8], from: u64, to: u64, mut cov: [u8]) {
+    fill_common(mut cov, from, to, 0, r.a, 0)
+    copy_common(mut cov, src, from, to, r.a, r.b)
+    fill_common(mut cov, from, to, r.b, r.c, 255)
+    copy_common(mut cov, src, from, to, r.c, r.d)
+    fill_common(mut cov, from, to, r.d, std.u64.MAX, 0)
+}
+
+/// Copies the coverage of a row's partly covered pixels.
+priv fn copy_partial(r: Row, src: [u8], mut cov: [u8]) {
+    let _ = std.slice.copy_bytes(mut cov[r.a..r.b], src[r.a..r.b])
+    let _ = std.slice.copy_bytes(mut cov[r.c..r.d], src[r.c..r.d])
+}
+
+/// Fills the pixels that are in both `a0..a1` and `b0..b1`.
+priv fn fill_common(mut cov: [u8], a0: u64, a1: u64, b0: u64, b1: u64, v: u8) {
+    let from = std.num.max<u64>(a0, b0)
+    let to = std.num.min<u64>(a1, b1)
+    if from < to { std.slice.fill(mut cov[from..to], v) }
+}
+
+priv fn copy_common(mut cov: [u8], src: [u8], a0: u64, a1: u64, b0: u64, b1: u64) {
+    let from = std.num.max<u64>(a0, b0)
+    let to = std.num.min<u64>(a1, b1)
+    if from < to { let _ = std.slice.copy_bytes(mut cov[from..to], src[from..to]) }
+}
+
+priv fn multiply_common(mut cov: [u8], src: [u8], a0: u64, a1: u64, b0: u64, b1: u64) {
+    let from = std.num.max<u64>(a0, b0)
+    let to = std.num.min<u64>(a1, b1)
+    for i in from..std.num.max<u64>(from, to) { cov[i] = times(cov[i], src[i]) }
+}
+
+/// Multiplies the coverage in `cov` by what `r` leaves uncovered of pixels `from..to`.
+priv fn cut_out(r: Row, src: [u8], from: u64, to: u64, mut cov: [u8]) {
+    let first = std.num.max<u64>(from, r.a)
+    for i in first..std.num.max<u64>(std.num.min<u64>(to, r.d), first) {
+        let k = if i >= r.b && i < r.c { 255u8 } else { src[i] }
+        cov[i] = times(cov[i], 255 - k)
+    }
+}
+
+/// Multiplies a row by another one.
+priv fn meet(r: Row, mut cov: [u8], o: Row, other: [u8]) -> Row {
+    if r.a >= o.b && r.d <= o.c { return r }
+    let a = std.num.max<u64>(r.a, o.a)
+    let d = std.num.min<u64>(r.d, o.d)
+    if a >= d { return NOTHING }
+    let b = std.num.max<u64>(r.b, o.b)
+    let c = std.num.min<u64>(r.c, o.c)
+    if b >= c {
+        b = d
+        c = d
+    }
+    for (from, to) in [(a, b), (c, d)] {
+        fill_common(mut cov, from, to, r.b, r.c, 255)
+        multiply_common(mut cov, other, from, to, o.a, o.b)
+        multiply_common(mut cov, other, from, to, o.c, o.d)
+    }
+    Row { a, b, c, d }
+}
+
+/// The pixels a drawing may touch, and the boxes that cut into those.
+priv struct Clipper { x0: i32, y0: i32, x1: i32, y1: i32, shapes: Vec<Shape> }
+
+priv fn clipper_empty(k: Clipper) -> bool { k.x0 >= k.x1 || k.y0 >= k.y1 }
+
+priv fn narrow(mut k: Clipper, e: Extent) {
+    k.x0 = std.num.max<i32>(k.x0, e.x0.floor().to_i32())
+    k.y0 = std.num.max<i32>(k.y0, e.y0.floor().to_i32())
+    k.x1 = std.num.min<i32>(k.x1, e.x1.ceil().to_i32())
+    k.y1 = std.num.min<i32>(k.y1, e.y1.ceil().to_i32())
+}
+
+/// Whether the box covers every pixel of the window: it's clear of the corners' columns or rows.
+priv fn covers(e: Extent, c: Corners, k: Clipper) -> bool {
+    let x0 = k.x0.to_f32()
+    let y0 = k.y0.to_f32()
+    let x1 = k.x1.to_f32()
+    let y1 = k.y1.to_f32()
+    if x0 < e.x0 || y0 < e.y0 || x1 > e.x1 || y1 > e.y1 { return false }
+    let beside = x0 >= e.x0 + std.f32.max(c.tl.rx, c.bl.rx) && x1 <= e.x1 - std.f32.max(c.tr.rx, c.br.rx)
+    let between = y0 >= e.y0 + std.f32.max(c.tl.ry, c.tr.ry) && y1 <= e.y1 - std.f32.max(c.bl.ry, c.br.ry)
+    beside || between
+}
+
+/// A canvas without a clip.
+priv fn whole_window(w: u32, h: u32) -> Clipper {
+    Clipper { x0: 0, y0: 0, x1: std.num.min<u32>(w, 1_000_000).to_i32(), y1: std.num.min<u32>(h, 1_000_000).to_i32(), shapes: [] }
+}
+
+/// The clip for drawing inside `area`.
+priv fn new_clipper(w: u32, h: u32, clip: view Clip, area: Extent) -> Clipper {
+    let k = whole_window(w, h)
+    narrow(mut k, area)
+    let .Some(limits) = extent(clip.bounds) else {
+        k.x1 = k.x0
+        return k
+    }
+    narrow(mut k, limits)
+    for i in 0..clip.rounded.len() {
+        let .Some(e) = extent(clip.rounded[i].0) else {
+            k.x1 = k.x0
+            return k
+        }
+        narrow(mut k, e)
+    }
+    if clipper_empty(k) { return k }
+    let square = fit_radii(SQUARE, limits)
+    if !covers(limits, square, k) { k.shapes.push(new_shape(limits, square, k.x0, k.x1)) }
+    for i in 0..clip.rounded.len() {
+        let .Some(e) = extent(clip.rounded[i].0) else { continue }
+        let corners = fit_radii(clip.rounded[i].1, e)
+        if !covers(e, corners, k) { k.shapes.push(new_shape(e, corners, k.x0, k.x1)) }
+    }
+    k
+}
+
+/// Applies the clip to a row whose coverage is in `cov`.
+priv fn clip_row(mut k: Clipper, y: i32, row: Row, mut cov: [u8]) -> Row {
+    let r = row
+    for i in 0..k.shapes.len() {
+        if r.a >= r.d { return NOTHING }
+        let o = shape_row(mut k.shapes[i], y)
+        r = meet(r, mut cov, o, k.shapes[i].cov.view_of())
+    }
+    r
+}

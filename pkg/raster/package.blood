@@ -1,0 +1,7 @@
+/// Anti-aliased drawing on an RGBA canvas.
+Package {
+    name: "raster"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

@@ -1,0 +1,82 @@
+/// Block layout: children below each other, with collapsing margins.
+namespace layout
+
+priv fn block(mut e: Engine, b: u32, space: Space, place: bool) -> Outcome {
+    let pad = e.frames[b].pad
+    let parent = e.frames[b].p
+    let align = parent.align
+    let isolated = e.frames[b].isolated
+    let cw = larger(space.w - across(pad), 0.0)
+    let inner = base.Size { w: cw, h: if space.basis >= 0.0 { larger(space.basis - down(pad), 0.0) } else { UNKNOWN } }
+    // Whether margins of the first and last child collapse with this box's own.
+    let open_top = !isolated && pad.top == 0.0
+    let open_bottom = !isolated && pad.bottom == 0.0 && space.h < 0.0
+    let y = pad.top
+    let pending = NO_MARGIN
+    let at_top = true
+    let top = NO_MARGIN
+    let c = e.frames[b].first
+    while c != NIL {
+        let next = e.frames[c].next
+        let p = e.frames[c].p
+        if p.position is .Absolute {
+            if place {
+                e.frames[c].x = pad.left
+                e.frames[c].y = if at_top && open_top { y } else { y + total(pending) }
+            }
+            c = next
+            continue
+        }
+        set_padding(mut e, c, cw)
+        let m = margins_of(p, cw)
+        let avail = cw - across(m)
+        let inline = e.frames[c].inline
+        let justify = own_justify(p, parent)
+        let fill = !inline && (justify is .Stretch || (justify is .Normal && !(e.frames[c].kind is .Image)))
+        let size = fit(mut e, c, inner, avail, fill, UNKNOWN)
+        let out = run(mut e, c, size, place)
+        let own = margin_of(m.top)
+        let x = pad.left + m.left
+        let free = avail - size.w
+        if inline {
+            x += match align { .Center => free / 2.0, .Right | .End => free, _ => 0.0 }
+            if free < 0.0 { x = pad.left + m.left }
+        } else { x += nudge(justify, free, p.margin.left.auto, p.margin.right.auto) }
+        if inline {
+            // A line of its own, so its margins stay inside it.
+            if at_top && open_top { top = pending } else { y += total(pending) }
+            at_top = false
+            y += m.top
+            if place { e.frames[c].x = x; e.frames[c].y = y }
+            y += out.h + m.bottom
+            pending = NO_MARGIN
+        } else if out.through {
+            pending = join(pending, join(own, out.top))
+            if place { e.frames[c].x = x; e.frames[c].y = if at_top && open_top { y } else { y + total(pending) } }
+            pending = join(pending, join(margin_of(m.bottom), out.bottom))
+        } else {
+            pending = join(pending, join(own, out.top))
+            if at_top && open_top { top = pending } else { y += total(pending) }
+            at_top = false
+            if place { e.frames[c].x = x; e.frames[c].y = y }
+            y += out.h
+            pending = join(margin_of(m.bottom), out.bottom)
+        }
+        c = next
+    }
+    let through = at_top && open_top && pad.bottom == 0.0 && space.h <= 0.0 && space.min <= 0.0
+    if through { return Outcome { h: 0.0, top: pending, bottom: NO_MARGIN, through: true } }
+    let bottom = NO_MARGIN
+    if at_top && open_top { top = pending }
+    else if open_bottom { bottom = pending }
+    else { y += total(pending) }
+    let natural = larger(y + pad.bottom, down(pad))
+    let h = if space.h >= 0.0 { space.h } else { within(natural, space.min, space.max) }
+    if h != natural { bottom = NO_MARGIN }
+    if place && !(parent.align_content is .Normal | .Auto) {
+        let (at, _) = spread(parent.align_content, larger(h - natural, 0.0), 1, false)
+        let c = e.frames[b].first
+        while c != NIL { e.frames[c].y += at; c = e.frames[c].next }
+    }
+    Outcome { h, top, bottom, through: false }
+}

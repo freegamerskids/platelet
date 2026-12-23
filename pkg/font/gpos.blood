@@ -1,0 +1,246 @@
+/// Glyph positioning.
+namespace font
+
+/// Applies a `GPOS` subtable to the current glyph and moves past what it positioned.
+priv fn apply_gpos(mut s: Shaper, x: Tables, kind: u32, at: u64, depth: u32) -> bool {
+    if kind == 7 || kind == 8 { return apply_context(mut s, x, kind == 8, at, depth) }
+    let t = x.t
+    let glyph = s.slots[s.next].id
+    let format = u16_at(t, at)
+    if format != 1 && (format != 2 || kind > 2) { return false }
+    let index = coverage_index(t, child(t, at, at + 2), glyph)
+    if index == NOT_FOUND { return false }
+    match kind {
+        1 => place_single(mut s, x, format, at, index),
+        2 => place_pair(mut s, x, format, at, index),
+        4 => place_on_base(mut s, x, at, index),
+        5 => place_on_ligature(mut s, x, at, index),
+        6 => place_on_mark(mut s, x, at, index),
+        _ => false,
+    }
+}
+
+/// Bytes of a value record: two for each bit of its format.
+@inline
+priv fn value_size(format: u32) -> u64 {
+    let bits = format - ((format >> 1) & 0x5555)
+    bits = (bits & 0x3333) + ((bits >> 2) & 0x3333)
+    bits = (bits + (bits >> 4)) & 0x0f0f
+    ((bits + (bits >> 8)) & 0x1f).to_u64() * 2
+}
+
+/// The change of a value at this weight. Device tables for pixel sizes don't apply to outlines.
+priv fn device_delta(s: Shaper, x: Tables, at: u64) -> f32 {
+    if at == 0 || s.scalars.is_empty() || u16_at(x.t, at + 4) != 0x8000 { return 0.0 }
+    store_delta(x.store, s.scalars, u16_at(x.t, at), u16_at(x.t, at + 2))
+}
+
+/// Adds the value record at `at` to glyph `i`. Its device offsets are relative to `base`.
+priv fn add_value(mut s: Shaper, x: Tables, format: u32, base: u64, at: u64, i: u64) {
+    if format == 0 { return }
+    let t = x.t
+    let from = at
+    let place = s.places[i]
+    if format & 1 != 0 {
+        place.dx += i16_at(t, from).to_f32()
+        from += 2
+    }
+    if format & 2 != 0 {
+        place.dy += i16_at(t, from).to_f32()
+        from += 2
+    }
+    if format & 4 != 0 {
+        place.advance += i16_at(t, from).to_f32()
+        from += 2
+    }
+    if format & 8 != 0 { from += 2 }
+    if format & 0x70 != 0 && !s.scalars.is_empty() {
+        if format & 0x10 != 0 {
+            place.dx += device_delta(s, x, child(t, base, from))
+            from += 2
+        }
+        if format & 0x20 != 0 {
+            place.dy += device_delta(s, x, child(t, base, from))
+            from += 2
+        }
+        if format & 0x40 != 0 { place.advance += device_delta(s, x, child(t, base, from)) }
+    }
+    s.places[i] = place
+}
+
+priv fn place_single(mut s: Shaper, x: Tables, format: u32, at: u64, index: u64) -> bool {
+    let value = u16_at(x.t, at + 4)
+    let from = at + 6
+    if format == 2 {
+        if index >= count_at(x.t, at + 6) { return false }
+        from = at + 8 + index * value_size(value)
+    }
+    let i = s.next
+    add_value(mut s, x, value, at, from, i)
+    advance_by(mut s, 1)
+    true
+}
+
+priv fn place_pair(mut s: Shaper, x: Tables, format: u32, at: u64, index: u64) -> bool {
+    let t = x.t
+    let first = s.next
+    let second = find_ahead(mut s, x, first + 1, ANY_GLYPH, 0, false)
+    if second == NOT_FOUND { return false }
+    let glyph = s.slots[second].id
+    let format1 = u16_at(t, at + 4)
+    let format2 = u16_at(t, at + 6)
+    let size1 = value_size(format1)
+    let size = size1 + value_size(format2)
+    let base = at
+    let values: u64 = 0
+    if format == 1 {
+        if index >= count_at(t, at + 8) { return false }
+        base = child(t, at, at + 10 + index * 2)
+        if base == 0 { return false }
+        let lo: u64 = 0
+        let hi = count_at(t, base)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let record = base + 2 + mid * (size + 2)
+            let found = u16_at(t, record)
+            if found == glyph {
+                values = record + 2
+                break
+            }
+            if found < glyph { lo = mid + 1 } else { hi = mid }
+        }
+        if values == 0 { return false }
+    } else {
+        let class2 = class_in(t, child(t, at, at + 10), glyph)
+        if class2 >= u16_at(t, at + 14) { return false }
+        let class1 = class_in(t, child(t, at, at + 8), s.slots[first].id)
+        if class1 >= u16_at(t, at + 12) { return false }
+        values = at + 16 + (class1.to_u64() * count_at(t, at + 14) + class2.to_u64()) * size
+    }
+    add_value(mut s, x, format1, base, values, first)
+    add_value(mut s, x, format2, base, values + size1, second)
+    // The second glyph can start the next pair unless this one adjusted it.
+    move_to(mut s, if format2 == 0 { second } else { second + 1 })
+    true
+}
+
+@derive(Copy)
+priv struct Anchor { x: f32, y: f32 }
+
+priv fn anchor_at(s: Shaper, x: Tables, at: u64) -> Anchor {
+    if at == 0 { return Anchor { x: 0.0, y: 0.0 } }
+    let anchor = Anchor { x: i16_at(x.t, at + 2).to_f32(), y: i16_at(x.t, at + 4).to_f32() }
+    if u16_at(x.t, at) == 3 && !s.scalars.is_empty() {
+        anchor.x += device_delta(s, x, child(x.t, at, at + 6))
+        anchor.y += device_delta(s, x, child(x.t, at, at + 8))
+    }
+    anchor
+}
+
+/// Puts the current mark, `mark` in the mark array, on glyph `target`, whose anchors, one for each of `classes` mark
+/// classes, are in row `row` of `anchors`.
+priv fn attach(mut s: Shaper, x: Tables, marks: u64, mark: u64, anchors: u64, row: u64, classes: u64, target: u64) -> bool {
+    let t = x.t
+    if marks == 0 || anchors == 0 || mark >= count_at(t, marks) || row >= count_at(t, anchors) { return false }
+    let class = count_at(t, marks + 2 + mark * 4)
+    if class >= classes { return false }
+    let to = child(t, anchors, anchors + 2 + (row * classes + class) * 2)
+    if to == 0 { return false }
+    let onto = anchor_at(s, x, to)
+    let own = anchor_at(s, x, child(t, marks, marks + 4 + mark * 4))
+    let i = s.next
+    // Like HarfBuzz, the height is that of the target as placed so far; its x is only final in settle_marks.
+    s.places[i] = Place { dx: onto.x - own.x, dy: onto.y - own.y + s.places[target].dy, back: (i - target).to_u32(), ..s.places[i] }
+    advance_by(mut s, 1)
+    true
+}
+
+/// Whether a mark may sit on this glyph: of the glyphs one became in a multiple substitution, only the first takes
+/// marks, or one right after a mark.
+priv fn takes_marks(s: Shaper, i: u64) -> bool {
+    let slot = s.slots[i]
+    if slot.props & IS_MULTIPLIED == 0 || lig_component(slot) == 0 || i == 0 { return true }
+    let before = s.slots[i - 1]
+    before.props & IS_MARK != 0 || before.props & IS_MULTIPLIED == 0 || before.lig >> 8 != slot.lig >> 8
+        || lig_component(slot) != lig_component(before) + 1
+}
+
+/// The nearest glyph before the current one that isn't a mark. Only looks at glyphs that earlier marks of this lookup
+/// didn't look at yet, so a long run of marks stays cheap. `bases` is the coverage of bases, 0 for ligatures.
+priv fn find_base(mut s: Shaper, x: Tables, bases: u64) -> u64 {
+    if s.base_until > s.next { forget_base(mut s) }
+    let i = s.next
+    while i > s.base_until && use_work(mut s, 1) {
+        i -= 1
+        let slot = s.slots[i]
+        if counts(s, x, slot, IS_MARK, false) != .Yes { continue }
+        if bases != 0 && !takes_marks(s, i) && coverage_index(x.t, bases, slot.id) == NOT_FOUND { continue }
+        s.base = i
+        break
+    }
+    s.base_until = s.next
+    s.base
+}
+
+priv fn place_on_base(mut s: Shaper, x: Tables, at: u64, mark: u64) -> bool {
+    let t = x.t
+    let bases = child(t, at, at + 4)
+    let base = find_base(mut s, x, bases)
+    if base == NOT_FOUND { return false }
+    let row = coverage_index(t, bases, s.slots[base].id)
+    if row == NOT_FOUND { return false }
+    attach(mut s, x, child(t, at, at + 8), mark, child(t, at, at + 10), row, count_at(t, at + 6), base)
+}
+
+priv fn place_on_ligature(mut s: Shaper, x: Tables, at: u64, mark: u64) -> bool {
+    let t = x.t
+    let base = find_base(mut s, x, 0)
+    if base == NOT_FOUND { return false }
+    let ligature = s.slots[base]
+    let index = coverage_index(t, child(t, at, at + 4), ligature.id)
+    let ligatures = child(t, at, at + 10)
+    if index == NOT_FOUND || ligatures == 0 || index >= count_at(t, ligatures) { return false }
+    let components = child(t, ligatures, ligatures + 2 + index * 2)
+    let count = count_at(t, components)
+    if components == 0 || count == 0 { return false }
+    // The component the mark followed, else the last one.
+    let own = s.slots[s.next]
+    let component = lig_component(own).to_u64()
+    let row = count - 1
+    if ligature.lig >> 8 != 0 && ligature.lig >> 8 == own.lig >> 8 && component > 0 { row = std.num.min(count, component) - 1 }
+    attach(mut s, x, child(t, at, at + 8), mark, components, row, count_at(t, at + 6), base)
+}
+
+priv fn place_on_mark(mut s: Shaper, x: Tables, at: u64, mark: u64) -> bool {
+    let t = x.t
+    let end = s.next
+    let flag = s.flag & ~IGNORE_CLASSES
+    let target = find_behind(mut s, x, end, flag, ANY_GLYPH, 0, false)
+    if target == NOT_FOUND { return false }
+    let below = s.slots[target]
+    if below.props & IS_MARK == 0 { return false }
+    let own = s.slots[s.next]
+    // Both must sit on the same base or ligature component, unless one of them is a ligature of marks itself.
+    let fits = if own.lig >> 8 == below.lig >> 8 {
+        own.lig >> 8 == 0 || lig_component(own) == lig_component(below)
+    } else {
+        (own.lig >> 8 != 0 && lig_component(own) == 0) || (below.lig >> 8 != 0 && lig_component(below) == 0)
+    }
+    if !fits { return false }
+    let row = coverage_index(t, child(t, at, at + 4), below.id)
+    if row == NOT_FOUND { return false }
+    attach(mut s, x, child(t, at, at + 8), mark, child(t, at, at + 10), row, count_at(t, at + 6), target)
+}
+
+/// Turns x offsets from the glyph a mark sits on into offsets from the mark's own place in the line.
+priv fn settle_marks(mut s: Shaper) {
+    for i in 0..s.places.len() {
+        let place = s.places[i]
+        if place.back == 0 { continue }
+        let target = i - place.back.to_u64()
+        if !use_work(mut s, place.back.to_u64()) { return }
+        place.dx += s.places[target].dx
+        for j in target..i { place.dx -= s.places[j].advance }
+        s.places[i] = place
+    }
+}

@@ -1,0 +1,167 @@
+namespace css
+
+priv const THEME: str = "--pf-ground:#101418;--pf-ground-fg:#f2f4f6;--pf-ground-mute:#8a94a0;--pf-ground-line:#2a3038;--pf-card:#1a2026;--pf-card-fg:#ffffff;--pf-card-mute:#99a3ae;--pf-accent:#ff5a36;--pf-accent-ink:#1b0500;--pf-accent-ground:#ff7a5c;--pf-accent-card:#ff8b70"
+
+/// The profile card: root, main, stats, stat, `b` with its text, `span`, brand and dot.
+priv fn profile_card() -> Doc {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div.cd.cd-og", THEME)
+    let main = put(mut d, root, "div.cd-og-main", "")
+    let stats = put(mut d, main, "div.cd-stats", "")
+    let stat = put(mut d, stats, "div.cd-stat", "")
+    let b = put(mut d, stat, "b", "")
+    let _ = put_words(mut d, b, "12,345")
+    let _ = put(mut d, stat, "span", "")
+    let brand = put(mut d, root, "div.cd-brand.cd-brand-end", "")
+    let _ = put(mut d, brand, "i.cd-dot", "")
+    let art = put(mut d, root, "div.cd-art", "")
+    let _ = put(mut d, art, "img", "")
+    let _ = put(mut d, main, "div.cd-two.cd-display.cd-title-xl", "")
+    let _ = put(mut d, main, "div.cd-covers", "")
+    d
+}
+
+test "the stylesheet of the share cards is understood completely" {
+    assert ignored(CARD_CSS).is_empty()
+}
+
+test "a share card gets the styles a browser gives it" {
+    let styles = styled(CARD_CSS, profile_card())?
+    let root = styles.of[0].clone()
+    assert root.display == Display.Flex && root.position == Position.Relative && root.border_box && root.clip
+    assert root.width == len(0.0, 1.0) && root.background == rgb(0x10, 0x14, 0x18) && root.color == rgb(0xf2, 0xf4, 0xf6)
+    assert root.padding == Edges.all(len(64.0, 0.0)) && root.column_gap == len(56.0, 0.0)
+
+    let b = styles.of[4].clone()
+    assert styles.families[b.text.families] == ["Anybody", "Inter", "sans-serif"]
+    assert b.text.size == 56.0 && b.text.weight == 800.0 && near(b.text.line_height, 72.8) && b.text.letter_spacing == 0.0
+    assert b.color == rgb(0xff, 0x7a, 0x5c) && b.border_box
+    // An item of a flex container.
+    assert b.display == Display.Block
+    assert styles.of[5].text == b.text && styles.of[5].color == b.color
+
+    let span = styles.of[6].clone()
+    assert span.text.size == 22.0 && span.color == rgb(0x8a, 0x94, 0xa0) && styles.families[span.text.families] == ["Inter", "sans-serif"]
+    let brand = styles.of[7].clone()
+    assert brand.position == Position.Absolute && brand.inset == Edges { top: AUTO, right: len(64.0, 0.0), bottom: len(52.0, 0.0), left: AUTO }
+    let dot = styles.of[8].clone()
+    assert dot.width == len(16.0, 0.0) && dot.grow == 0.0 && dot.shrink == 0.0 && dot.radius == Edges.all(len(999.0, 0.0)) && dot.background == rgb(0xff, 0x5a, 0x36)
+    assert dot.text.italic
+    assert styles.of[10].fit == Fit.Cover && styles.of[10].height == len(0.0, 1.0)
+    let title = styles.of[11].clone()
+    assert title.display == Display.LineClamp && title.line_clamp == 2 && title.clip && title.text.size == 84.0
+    assert near(title.text.letter_spacing, -0.84) && near(title.text.line_height, 85.68)
+    let covers = styles.of[12].clone()
+    assert covers.columns == [.Fixed(len(220.0, 0.0)), .Fixed(len(220.0, 0.0))] && covers.auto_rows == Track.Fixed(len(220.0, 0.0))
+    assert covers.align_self == Align.Center && covers.basis == AUTO
+}
+
+priv fn next_random(mut x: u32) -> u32 {
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    x
+}
+
+/// Pieces that steer mutations into the less used parts of the parser.
+priv const SEEDS: [str; 44] = [
+    "calc(", "var(--a", ")", "}", "{", ";", ":", "\"", "'", "\\", "/*", "*/", "!important", "@media (width>1px){", "url(", "#", "-", "1e99", "%",
+    "linear-gradient(red -10%,20%,blue 5%)", "radial-gradient(circle at 10% 20%,red,blue)", "--a:var(--b)", "--b:var(--a,1px)", ":not(", ":is(",
+    ":nth-child(-2n+", " > ", " ~ ", " + ", "clamp(1px,2vw,", "repeat(9999999,", "minmax(0,1fr)", "span 99999999", "/ -1", "inherit", "color-mix(in oklab,red 10%,",
+    "oklch(1e30 1e30 1e30)", "infinity", "0/0", "box-shadow:1px 1px 1px red,", "grid-column:", "font:", "border:", "background:",
+]
+
+priv fn check_parse(css: Vec<u8>, tree: Tree) {
+    let sheet = Sheet.parse(css)
+    let styles = sheet.compute(tree, CARD)
+    assert styles.of.len() == tree.nodes.len()
+    for style in styles.of {
+        assert style.text.families < styles.families.len()
+        assert std.f32.is_finite(style.width.px) && std.f32.is_finite(style.text.size) && std.f32.is_finite(style.text.line_height)
+        assert style.column.span >= 1 && style.column.span <= 1000 && style.opacity >= 0.0 && style.opacity <= 1.0
+        for gradient in style.gradients {
+            let stops = match gradient { .Linear { stops, .. } => stops.clone(), .Radial { stops, .. } => stops.clone() }
+            let before: f32 = 0.0
+            for stop in stops {
+                assert stop.at >= before && stop.at <= 1.0
+                before = stop.at
+            }
+        }
+    }
+}
+
+test "no mutation of the stylesheet traps" {
+    let wire = wire_of(profile_card())
+    let tree = Tree.read(wire)?
+    let source = std.bytes.of_str(CARD_CSS)
+    let x: u32 = 2_463_534_242
+    for _ in 0..1500u32 {
+        // A window, so that a mutation meets as much of the parser as the whole sheet would.
+        let from = (next_random(mut x) % (source.len().to_u32() - 1500)).to_u64()
+        let css: Vec<u8> = []
+        css.push_bytes(source.view_of()[from..from + 1500])
+        for _ in 0..1 + next_random(mut x) % 12 {
+            let at = (next_random(mut x) % css.len().to_u32()).to_u64()
+            match next_random(mut x) % 3 {
+                0 => css[at] = next_random(mut x).to_u8(),
+                1 => {
+                    let rest = css.slice(at, css.len())
+                    css.truncate(at)
+                    css.push_bytes(std.bytes.of_str(SEEDS[(next_random(mut x) % 44).to_u64()]))
+                    css.push_bytes(rest)
+                }
+                _ => css.truncate(at + 1),
+            }
+        }
+        check_parse(css, tree)
+    }
+}
+
+test "no mutation of an inline style traps" {
+    let sheet = Sheet.parse(CARD_CSS)
+    let x: u32 = 88_675_123
+    for _ in 0..4000u32 {
+        let style: str = ""
+        for _ in 0..1 + next_random(mut x) % 14 {
+            style.push(SEEDS[(next_random(mut x) % 44).to_u64()])
+            if next_random(mut x) % 3 == 0 { style.push(";") }
+        }
+        let d = new_doc()
+        let root = put(mut d, ROOT, "div.cd", style)
+        let _ = put(mut d, root, "p", style)
+        let wire = wire_of(d)
+        let tree = Tree.read(wire)?
+        assert sheet.compute(tree, CARD).of.len() == 2
+    }
+}
+
+test "no mutation of a wire tree traps" {
+    let sheet = Sheet.parse(CARD_CSS)
+    let good = wire_of(profile_card())
+    let x: u32 = 521_288_629
+    let read: u32 = 0
+    for _ in 0..4000u32 {
+        let wire = good.clone()
+        for _ in 0..1 + next_random(mut x) % 3 {
+            let at = (next_random(mut x) % wire.len().to_u32()).to_u64()
+            // Small numbers often give another valid tree.
+            wire[at] = if next_random(mut x) % 2 == 0 { (next_random(mut x) % 16).to_u8() } else { next_random(mut x).to_u8() }
+        }
+        if next_random(mut x) % 8 == 0 { wire.truncate((next_random(mut x) % wire.len().to_u32()).to_u64()) }
+        if (try Tree.read(wire)) is .Ok(tree) {
+            read += 1
+            assert sheet.compute(tree, CARD).of.len() == tree.nodes.len()
+        }
+    }
+    assert read > 500
+}
+
+test "viewports that aren't sizes don't trap" {
+    let sheet = Sheet.parse(".cd{width:50vw;font-size:3vmax}")
+    let wire = wire_of(profile_card())
+    let tree = Tree.read(wire)?
+    for v in [std.f32.NAN, std.f32.INFINITY, -1.0, 0.0] {
+        let s = sheet.compute(tree, base.Size { w: v, h: v })
+        assert std.f32.is_finite(s.of[0].width.px) && std.f32.is_finite(s.of[0].text.size)
+    }
+}

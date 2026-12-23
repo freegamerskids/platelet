@@ -1,0 +1,275 @@
+/// Length-limited canonical Huffman codes.
+namespace png
+
+/// Longest literal, length and distance code. Four literals and the seven bits left from the last
+/// flush then fit a 64-bit word.
+priv const MAX_CODE_BITS: u32 = 14
+/// Literals, lengths and the end of block; distances follow in the same histogram.
+priv const LITLEN_SYMBOLS: u64 = 288
+priv const DIST_SYMBOLS: u64 = 32
+priv const SYMBOLS: u64 = 320
+priv const END_OF_BLOCK: u64 = 256
+
+priv const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Code lengths for `freq` into `lens`, none over `limit`. At least two symbols get a code: some
+/// decoders refuse a lone one. Frequencies stay below 2^18.
+@overflow(wrap)
+priv fn code_lengths(freq: [u32], limit: u32, mut lens: [u8]) {
+    let n = freq.len()
+    // Frequency above, symbol in the low nine bits.
+    let used = [0u32; 288]
+    let count: u64 = 0
+    for i in 0..n {
+        lens[i] = 0
+        if freq[i] != 0 {
+            used[count] = (freq[i] << 9) | i.to_u32()
+            count += 1
+        }
+    }
+    let spare: u32 = 0
+    while count < 2 {
+        if count == 0 || used[0] & 511 != spare {
+            used[count] = (1u32 << 9) | spare
+            count += 1
+        }
+        spare += 1
+    }
+    let sorted = [0u32; 288]
+    sort_by_frequency(mut used, mut sorted, count)
+
+    let depth = [0u32; 288]
+    for i in 0..count { depth[i] = used[i] >> 9 }
+    minimum_redundancy(mut depth, count)
+
+    let per_len = [0u32; 33]
+    for i in 0..count { per_len[std.num.min<u32>(depth[i], limit)] += 1 }
+    // Cutting the longest codes short overfills the code; lengthen others until it fits.
+    let filled: u32 = 0
+    for len in 1..limit + 1 { filled += per_len[len] << (limit - len) }
+    while filled > 1u32 << limit {
+        per_len[limit] -= 1
+        let len = limit - 1
+        while per_len[len] == 0 { len -= 1 }
+        per_len[len] -= 1
+        per_len[len + 1] += 2
+        filled -= 1
+    }
+    let i = count
+    for len in 1..limit + 1 {
+        for _ in 0..per_len[len] {
+            i -= 1
+            lens[used[i] & 511] = len.to_u8()
+        }
+    }
+}
+
+/// Two counting passes over nine bits of the frequency each.
+@overflow(wrap)
+priv fn sort_by_frequency(mut a: [u32; 288], mut b: [u32; 288], count: u64) {
+    let low = [0u32; 512]
+    let high = [0u32; 512]
+    for i in 0..count {
+        low[(a[i] >> 9) & 511] += 1
+        high[a[i] >> 18 & 511] += 1
+    }
+    let l: u32 = 0
+    let h: u32 = 0
+    for i in 0..512u64 {
+        l += low[i]
+        low[i] = l - low[i]
+        h += high[i]
+        high[i] = h - high[i]
+    }
+    for i in 0..count {
+        let k = (a[i] >> 9) & 511
+        b[low[k]] = a[i]
+        low[k] += 1
+    }
+    for i in 0..count {
+        let k = b[i] >> 18 & 511
+        a[high[k]] = b[i]
+        high[k] += 1
+    }
+}
+
+/// Moffat and Katajainen's in-place construction: ascending frequencies in, code lengths out.
+/// `n` is at least 2.
+@overflow(wrap)
+priv fn minimum_redundancy(mut a: [u32; 288], n: u64) {
+    a[0] += a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    for next in 1..n - 1 {
+        let sum: u32 = 0
+        for pick in 0..2u32 {
+            if leaf >= n || (root < next && a[root] < a[leaf]) {
+                sum += a[root]
+                a[root] = next.to_u32()
+                root += 1
+            } else {
+                sum += a[leaf]
+                leaf += 1
+            }
+        }
+        a[next] = sum
+    }
+    a[n - 2] = 0
+    let k = n - 2
+    while k > 0 {
+        k -= 1
+        a[k] = a[a[k]] + 1
+    }
+    // `a[0..inner]` holds depths of internal nodes, deepest first; turn them into leaf depths.
+    let open: u64 = 1
+    let inner = n - 1
+    let to = n
+    let depth: u32 = 0
+    while open > 0 {
+        let internal: u64 = 0
+        while inner > 0 && a[inner - 1] == depth {
+            internal += 1
+            inner -= 1
+        }
+        while open > internal {
+            to -= 1
+            a[to] = depth
+            open -= 1
+        }
+        open = 2 * internal
+        depth += 1
+    }
+}
+
+/// Canonical codes for the writer: the length in the low six bits, so that the lengths of a few
+/// codes add up in place, and above it the code, bit-reversed.
+@overflow(wrap)
+priv fn canonical_codes(lens: [u8], mut codes: [u32]) {
+    let next = [0u32; 17]
+    for len in lens { next[len.to_u64() + 1] += 1 }
+    next[1] = 0
+    for len in 1..16u64 { next[len + 1] = (next[len + 1] + next[len]) << 1 }
+    // `next[len]` now holds twice the sum up to `len - 1`: the first code of that length.
+    for i in 0..lens.len() {
+        let len = lens[i].to_u32()
+        if len == 0 {
+            codes[i] = 0
+            continue
+        }
+        let code = next[len]
+        next[len] = code + 1
+        codes[i] = (reversed(code, len) << 6) | len
+    }
+}
+
+/// The low `len` bits (1 to 15) of `code`, back to front.
+@overflow(wrap)
+priv fn reversed(code: u32, len: u32) -> u32 {
+    let v = ((code >> 1) & 0x5555) | ((code & 0x5555) << 1)
+    v = ((v >> 2) & 0x3333) | ((v & 0x3333) << 2)
+    v = ((v >> 4) & 0x0f0f) | ((v & 0x0f0f) << 4)
+    (((v >> 8) & 0xff) | ((v & 0xff) << 8)) >> (16 - len)
+}
+
+/// The start of a dynamic block: how the code lengths themselves are coded.
+pub struct Preamble {
+    litlens: u64
+    dists: u64
+    /// Symbol, extra value from bit 8.
+    items: [u16; 320]
+    count: u64
+    lens: [u8; 19]
+    /// How many of `lens` are sent.
+    sent: u64
+    bits: u64
+}
+
+pub fn Preamble.new() -> Preamble {
+    Preamble { litlens: 0, dists: 0, items: [0; 320], count: 0, lens: [0; 19], sent: 0, bits: 0 }
+}
+
+@overflow(wrap)
+pub fn Preamble.plan(mut p: Preamble, lens: [u8; 320]) {
+    p.litlens = 286
+    while lens[p.litlens - 1] == 0 { p.litlens -= 1 }
+    p.dists = 30
+    while p.dists > 1 && lens[LITLEN_SYMBOLS + p.dists - 1] == 0 { p.dists -= 1 }
+    let all = [0u8; 320]
+    let n = p.litlens + p.dists
+    for i in 0..p.litlens { all[i] = lens[i] }
+    for i in 0..p.dists { all[p.litlens + i] = lens[LITLEN_SYMBOLS + i] }
+
+    let freq = [0u32; 19]
+    let extra: u64 = 0
+    p.count = 0
+    let i: u64 = 0
+    while i < n {
+        let len = all[i]
+        let run: u64 = 1
+        while i + run < n && all[i + run] == len { run += 1 }
+        i += run
+        if len != 0 {
+            p.item(len.to_u16(), 0, mut freq)
+            run -= 1
+        }
+        while run >= 3 {
+            let (symbol, least, most, bits) = if len != 0 { (16u16, 3u64, 6u64, 2u64) } else if run < 11 { (17u16, 3u64, 10u64, 3u64) } else { (18u16, 11u64, 138u64, 7u64) }
+            let take = std.num.min<u64>(run, most)
+            p.item(symbol, take - least, mut freq)
+            extra += bits
+            run -= take
+        }
+        for _ in 0..run { p.item(len.to_u16(), 0, mut freq) }
+    }
+    code_lengths(freq, 7, mut p.lens)
+    p.sent = 19
+    while p.lens[CODE_ORDER[p.sent - 1]] == 0 { p.sent -= 1 }
+    p.bits = 17 + p.sent * 3 + extra
+    for s in 0..19u64 { p.bits += freq[s].to_u64() * p.lens[s].to_u64() }
+}
+
+@overflow(wrap)
+priv fn Preamble.item(mut p: Preamble, symbol: u16, extra: u64, mut freq: [u32; 19]) {
+    p.items[p.count] = symbol | (extra.to_u16() << 8)
+    p.count += 1
+    freq[symbol] += 1
+}
+
+@overflow(wrap)
+pub fn Preamble.write(p: Preamble, last: bool, mut w: BitWriter, mut out: [u8]) {
+    w.put(mut out, (if last { 5 } else { 4 }) | ((p.litlens - 257) << 3) | ((p.dists - 1) << 8) | ((p.sent - 4) << 13), 17)
+    for i in 0..p.sent { w.put(mut out, p.lens[CODE_ORDER[i]].to_u64(), 3) }
+    let codes = [0u32; 19]
+    canonical_codes(p.lens, mut codes)
+    for i in 0..p.count {
+        let symbol = (p.items[i] & 255).to_u64()
+        let code = codes[symbol]
+        w.put(mut out, (code >> 6).to_u64(), (code & 63).to_u64())
+        let extra = (p.items[i] >> 8).to_u64()
+        if symbol == 16 { w.put(mut out, extra, 2) }
+        if symbol == 17 { w.put(mut out, extra, 3) }
+        if symbol == 18 { w.put(mut out, extra, 7) }
+    }
+}
+
+/// Appends bits, lowest first. Every write stores eight bytes, so `out` needs that much room past
+/// the end of the stream.
+@derive(Copy)
+pub struct BitWriter { pos: u64, acc: u64, used: u64 }
+
+/// `used` is at most 7 before and after, so `count` can be up to 56.
+@overflow(wrap) @inline(always)
+pub fn BitWriter.put(mut w: BitWriter, mut out: [u8], value: u64, count: u64) {
+    let acc = w.acc | (value << w.used)
+    let used = w.used + count
+    std.bytes.store_u64_le_slice(mut out, w.pos, acc)
+    w.pos += used >> 3
+    w.acc = acc >> (used & 56)
+    w.used = used & 7
+}
+
+/// Pads to a whole byte.
+@overflow(wrap)
+pub fn BitWriter.align(mut w: BitWriter, mut out: [u8]) {
+    if w.used > 0 { w.put(mut out, 0, 8 - w.used) }
+}

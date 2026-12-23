@@ -1,0 +1,293 @@
+/// GIF frames composited onto the logical screen the way browsers do: a frame disposed "to
+/// background" clears to transparent, whatever the palette says. (`image.gif_next` follows
+/// Pillow, which fills with the background color.)
+namespace picture
+
+/// Browsers play GIF delays under 20 ms as 100 ms; keep that timing in the WebP.
+priv const MIN_GIF_DELAY_MS: u32 = 20
+priv const DEFAULT_GIF_DELAY_MS: u32 = 100
+/// Largest single frame, in pixels: 50 MB of RGBA.
+priv const MAX_GIF_FRAME_PIXELS: u64 = 12_500_000
+
+@derive(Copy)
+priv struct Rect { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy, Eq)
+priv enum Disposal { Keep, Background, Previous }
+
+/// One image descriptor with the graphic control that preceded it.
+priv struct GifFrame {
+    left: u64
+    top: u64
+    w: u64
+    h: u64
+    interlaced: bool
+    /// Offset and entry count of the local color table; no entries means the global one.
+    colors_at: u64
+    colors: u64
+    code_size: u32
+    /// The first data sub-block's length byte.
+    data_at: u64
+    delay: u32
+    disposal: Disposal
+    transparent: Option<u8>
+}
+
+pub struct Gif {
+    pub size: Size
+    pub count: u32
+    /// The composited frame after [[Gif.next]].
+    pub canvas: Vec<u8>
+    priv at: u64
+    priv colors_at: u64
+    priv colors: u64
+    /// Canvas before the last frame, kept when that frame is disposed "to previous".
+    priv saved: Vec<u8>
+    priv disposal: Disposal
+    priv last: Rect
+    priv codes: Vec<u8>
+    priv indices: Vec<u8>
+}
+
+pub fn Gif.empty() -> Gif {
+    Gif {
+        size: Size { w: 0, h: 0 }, count: 0, canvas: [], at: 0, colors_at: 0, colors: 0, saved: [],
+        disposal: .Keep, last: Rect { x: 0, y: 0, w: 0, h: 0 }, codes: [], indices: [],
+    }
+}
+
+/// Reads the header and counts frames without decoding them, so oversized animations fail fast.
+pub fn Gif.open(data: [u8]) -> Gif fails { Fault } {
+    if data.len() < 13 || (!data[0..6].eq(b"GIF87a") && !data[0..6].eq(b"GIF89a")) { fail Fault.DecodeFailed }
+    let g = Gif.empty()
+    g.size = Size { w: std.bytes.load_u16_le(data, 6).to_u32(), h: std.bytes.load_u16_le(data, 8).to_u32() }
+    if g.size.pixels() > MAX_ANIMATION_CANVAS_PIXELS { fail Fault.TooLarge }
+    g.at = 13
+    if data[10] & 0x80 != 0 {
+        g.colors_at = 13
+        g.colors = 2u64 << (data[10] & 7).to_u64()
+        g.at += g.colors * 3
+    }
+    let at = g.at
+    while gif_frame(data, mut at, g.colors > 0)? is .Some(_) {
+        g.count += 1
+        if g.count > MAX_FRAMES { fail Fault.TooLarge }
+    }
+    if g.count == 0 || g.size.w == 0 || g.size.h == 0 { fail Fault.DecodeFailed }
+    g.canvas = Vec.filled(g.size.pixels() * 4, 0u8)
+    g
+}
+
+priv fn byte_at(data: [u8], at: u64) -> u8 fails { Fault } {
+    if at >= data.len() { fail Fault.DecodeFailed }
+    data[at]
+}
+
+/// Parses blocks up to and including the next frame; `.None` at the trailer.
+priv fn gif_frame(data: [u8], mut at: u64, has_global: bool) -> Option<GifFrame> fails { Fault } {
+    let delay: u32 = 0
+    let disposal = Disposal.Keep
+    let transparent: Option<u8> = .None
+    while true {
+        let block = byte_at(data, at)?
+        at += 1
+        if block == 0x3b { return .None }
+        if block == 0x21 {
+            let label = byte_at(data, at)?
+            at += 1
+            if label != 0x01 && label != 0xf9 && label != 0xfe && label != 0xff { fail Fault.DecodeFailed }
+            let body_at = at
+            let body_len: u64 = 0
+            while true {
+                let len = byte_at(data, at)?.to_u64()
+                at += 1
+                if len == 0 { break }
+                body_at = at
+                body_len = len
+                at += len
+            }
+            if label == 0xf9 {
+                if body_len != 4 { fail Fault.DecodeFailed }
+                let flags = data[body_at]
+                disposal = match (flags >> 2) & 7 { 2 => .Background, 3 => .Previous, _ => .Keep }
+                delay = std.bytes.load_u16_le(data, body_at + 1).to_u32() * 10
+                transparent = if flags & 1 != 0 { .Some(data[body_at + 3]) } else { .None }
+            }
+            continue
+        }
+        if block != 0x2c || at + 9 > data.len() { fail Fault.DecodeFailed }
+        let flags = data[at + 8]
+        let f = GifFrame {
+            left: std.bytes.load_u16_le(data, at).to_u64(), top: std.bytes.load_u16_le(data, at + 2).to_u64(),
+            w: std.bytes.load_u16_le(data, at + 4).to_u64(), h: std.bytes.load_u16_le(data, at + 6).to_u64(),
+            interlaced: flags & 0x40 != 0, colors_at: at + 9, colors: if flags & 0x80 != 0 { 2u64 << (flags & 7).to_u64() } else { 0 },
+            code_size: 0, data_at: 0, delay, disposal, transparent,
+        }
+        at += 9 + f.colors * 3
+        if f.colors == 0 && !has_global { fail Fault.DecodeFailed }
+        f.code_size = byte_at(data, at)?.to_u32()
+        if f.code_size < 1 || f.code_size > 11 { fail Fault.DecodeFailed }
+        at += 1
+        f.data_at = at
+        while true {
+            let len = byte_at(data, at)?.to_u64()
+            at += 1 + len
+            if len == 0 { break }
+        }
+        return .Some(f)
+    }
+    fail Fault.DecodeFailed
+}
+
+/// Composites the next frame and returns its display time, or `.None` after the last. `data` is
+/// the slice given to [[Gif.open]].
+pub fn Gif.next(mut g: Gif, data: [u8]) -> Option<u32> fails { Fault } {
+    let width = g.size.w.to_u64()
+    let height = g.size.h.to_u64()
+    match g.disposal {
+        .Background => {
+            for y in g.last.y..g.last.y + g.last.h {
+                let start = (y * width + g.last.x) * 4
+                let row = g.canvas.slice_mut(start, start + g.last.w * 4)
+                std.slice.fill<u8>(mut row, 0u8)
+            }
+        },
+        .Previous => {
+            let canvas = g.canvas.view_of_mut()
+            let _ = std.slice.copy_bytes(mut canvas, g.saved.view_of())
+        },
+        .Keep => (),
+    }
+    g.disposal = .Keep
+    let .Some(f) = gif_frame(data, mut g.at, g.colors > 0)? else { return .None }
+    let pixels = f.w * f.h
+    if pixels == 0 || pixels > MAX_GIF_FRAME_PIXELS { fail Fault.DecodeFailed }
+
+    g.codes.clear()
+    let at = f.data_at
+    while data[at] != 0 {
+        let len = data[at].to_u64()
+        g.codes.push_bytes(data[at + 1..at + 1 + len])
+        at += 1 + len
+    }
+    // Refills read whole words.
+    let pad = [0u8; 8]
+    g.codes.push_bytes(pad)
+    g.indices.resize_u8(pixels + 16, 0)
+    let indices = g.indices.view_of_mut()
+    lzw_decode(g.codes.view_of(), f.code_size, mut indices, pixels)?
+
+    if f.disposal == .Previous {
+        g.saved.clear()
+        g.saved.push_bytes(g.canvas.view_of())
+    }
+    // Entries past the color table, like the transparent one, leave the canvas showing through.
+    let colors = [0u32; 256]
+    let (table_at, entries) = if f.colors > 0 { (f.colors_at, f.colors) } else { (g.colors_at, g.colors) }
+    for i in 0..entries { colors[i] = std.bytes.load_u24_le(data, table_at + i * 3) | 0xff00_0000 }
+    if f.transparent is .Some(t) { colors[t] = 0 }
+    let x = std.num.min<u64>(f.left, width)
+    let y = std.num.min<u64>(f.top, height)
+    let rect = Rect { x, y, w: std.num.min<u64>(f.w, width - x), h: std.num.min<u64>(f.h, height - y) }
+    let canvas = g.canvas.view_of_mut()
+    draw_indices(g.indices.view_of(), f, colors, rect, mut canvas, width)
+    g.last = rect
+    g.disposal = f.disposal
+    .Some(if f.delay < MIN_GIF_DELAY_MS { DEFAULT_GIF_DELAY_MS } else { f.delay })
+}
+
+@overflow(wrap)
+priv fn draw_indices(indices: [u8], f: GifFrame, colors: [u32; 256], rect: Rect, mut canvas: [u8], width: u64) {
+    let row: u64 = 0
+    let pass: u64 = 0
+    for i in 0..f.h {
+        if row < rect.h {
+            let from = indices[i * f.w..i * f.w + rect.w]
+            let start = ((rect.y + row) * width + rect.x) * 4
+            for x in 0..from.len() {
+                let c = colors[from[x]]
+                if c != 0 { std.bytes.store_u32_le_slice(mut canvas, start + x * 4, c) }
+            }
+        }
+        if !f.interlaced {
+            row += 1
+            continue
+        }
+        row += [8u64, 8, 4, 2][pass]
+        while row >= f.h && pass < 3 {
+            pass += 1
+            row = [0u64, 4, 2, 1][pass]
+        }
+    }
+}
+
+/// Decodes exactly `count` indices; `out` has 16 bytes past them. Each code is remembered as the
+/// place in `out` where its string was first written.
+@overflow(wrap)
+priv fn lzw_decode(codes: [u8], code_size: u32, mut out: [u8], count: u64) fails { Fault } {
+    let clear = 1u32 << code_size
+    let stop = clear + 1
+    let first = clear + 2
+    // Per code: start in the low half, length in the high half.
+    let table = [0u64; 4096]
+    let next = first
+    let width = code_size + 1
+    let have_prev = false
+    let prev_at: u64 = 0
+    let prev_len: u64 = 0
+    let end = (codes.len() - 8) * 8
+    let bit: u64 = 0
+    let pos: u64 = 0
+    while pos < count {
+        if bit + width.to_u64() > end { fail Fault.DecodeFailed }
+        let code = (std.bytes.load_u32_le(codes, bit >> 3) >> (bit & 7).to_u32()) & ((1u32 << width) - 1)
+        bit += width.to_u64()
+        if code == clear {
+            next = first
+            width = code_size + 1
+            have_prev = false
+            continue
+        }
+        if code == stop { fail Fault.DecodeFailed }
+        let from: u64 = 0
+        let len: u64 = 1
+        if code < clear {
+            out[pos] = code.to_u8()
+        } else {
+            if !have_prev || code > next || (code == next && next == 4096) { fail Fault.DecodeFailed }
+            if code < next {
+                let e = table[code & 4095]
+                from = e & 0xffff_ffff
+                len = e >> 32
+            } else {
+                // The string being defined: the last one plus its own first byte.
+                from = prev_at
+                len = prev_len + 1
+            }
+            let room = count - pos
+            if len > room { len = room }
+            let i: u64 = 0
+            if pos - from >= 16 {
+                while i < len {
+                    std.simd.u8x16.store(std.simd.u8x16.load(out, from + i), mut out, pos + i)
+                    i += 16
+                }
+            } else {
+                while i < len {
+                    out[pos + i] = out[from + i]
+                    i += 1
+                }
+            }
+        }
+        if have_prev && next < 4096 {
+            // The previous string plus this one's first byte is exactly what `out` holds there.
+            table[next & 4095] = prev_at | ((prev_len + 1) << 32)
+            next += 1
+            if next == 1u32 << width && width < 12 { width += 1 }
+        }
+        have_prev = true
+        prev_at = pos
+        prev_len = len
+        pos += len
+    }
+}

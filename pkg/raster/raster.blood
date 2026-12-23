@@ -1,0 +1,264 @@
+/// Drawing on an RGBA canvas. Coordinates are device pixels; a pixel's center is at +0.5.
+namespace raster
+
+/// Premultiplied RGBA8, rows top to bottom.
+pub struct Canvas { pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+/// Corner radii: top left, top right, bottom right, bottom left.
+@derive(Copy, Eq, Show)
+pub struct Radii { pub tl: f32, pub tr: f32, pub br: f32, pub bl: f32 }
+
+pub const SQUARE: Radii = Radii { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub color: base.Color, pub at: f32 }
+
+/// A linear gradient runs from (x0, y0) to (x1, y1); a radial one is centered on (x, y).
+/// Colors are interpolated premultiplied.
+pub enum Paint {
+    Solid(base.Color),
+    Linear { x0: f32, y0: f32, x1: f32, y1: f32, stops: Vec<Stop> },
+    Radial { x: f32, y: f32, rx: f32, ry: f32, stops: Vec<Stop> },
+}
+
+/// Everything drawn is limited to `bounds` and to each rounded box.
+pub struct Clip { pub bounds: base.Rect, pub rounded: Vec<(base.Rect, Radii)> }
+
+/// Coverage of a shape, one byte per pixel; (left, top) is its corner relative to the origin.
+pub struct Mask { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub coverage: Vec<u8> }
+
+/// A transparent canvas.
+pub fn Canvas.new(w: u32, h: u32) -> Canvas { Canvas { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) } }
+
+/// Where the pixels `x0..x1` of the row at `y` are in a canvas `w` pixels wide.
+@inline
+priv fn row_bytes(w: u32, y: i32, x0: i32, x1: i32) -> (u64, u64) {
+    let start = y.to_u64() * w.to_u64()
+    ((start + x0.to_u64()) * 4, (start + x1.to_u64()) * 4)
+}
+
+/// Fills a box. Radii too large for it shrink together, as in CSS.
+pub fn Canvas.fill(mut c: Canvas, clip: view Clip, rect: base.Rect, radii: Radii, paint: view Paint) {
+    let .Some(e) = extent(rect) else { return }
+    let k = new_clipper(c.w, c.h, clip, e)
+    if clipper_empty(k) { return }
+    let brush = new_brush(paint, k)
+    if brush.shade is .Plain && brush.color == 0 { return }
+    let shape = new_shape(e, fit_radii(radii, e), k.x0, k.x1)
+    let clipped = k.shapes.len() > 0
+    let scratch: Vec<u8> = Vec.filled(if clipped { shape.cov.len() } else { 0 }, 0u8)
+    for y in k.y0..k.y1 {
+        let row = shape_row(mut shape, y)
+        let (from, to) = row_bytes(c.w, y, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        if clipped {
+            let cov = scratch.view_of_mut()
+            copy_partial(row, shape.cov.view_of(), mut cov)
+            let cut = clip_row(mut k, y, row, mut cov)
+            paint_row(mut brush, y, cut, scratch.view_of(), mut dst)
+        } else {
+            paint_row(mut brush, y, row, shape.cov.view_of(), mut dst)
+        }
+    }
+}
+
+/// A border inside `rect`: widths and colors are top, right, bottom, left.
+pub fn Canvas.border(mut c: Canvas, clip: view Clip, rect: base.Rect, radii: Radii, widths: [f32; 4], colors: [base.Color; 4]) {
+    let .Some(e) = extent(rect) else { return }
+    let w = [positive(widths[0]), positive(widths[1]), positive(widths[2]), positive(widths[3])]
+    let drawn = false
+    let uniform = true
+    let color = base.TRANSPARENT
+    for i in 0..4u64 {
+        if w[i] > 0.0 {
+            if drawn && colors[i] != color { uniform = false }
+            color = colors[i]
+            drawn = true
+        }
+    }
+    if !drawn || (uniform && color.a == 0) { return }
+    let k = new_clipper(c.w, c.h, clip, e)
+    if clipper_empty(k) { return }
+    let corners = fit_radii(radii, e)
+    let hole = Extent { x0: e.x0 + w[3], y0: e.y0 + w[0], x1: e.x1 - w[1], y1: e.y1 - w[2] }
+    // None if the border fills the box.
+    let inner: Vec<Shape> = []
+    if hole.x1 > hole.x0 && hole.y1 > hole.y0 {
+        let inside = Corners {
+            tl: shrunk(corners.tl, w[3], w[0]),
+            tr: shrunk(corners.tr, w[1], w[0]),
+            br: shrunk(corners.br, w[1], w[2]),
+            bl: shrunk(corners.bl, w[3], w[2]),
+        }
+        inner.push(new_shape(hole, inside, k.x0, k.x1))
+    }
+    let outer = new_shape(e, corners, k.x0, k.x1)
+    // Only for sides of different colors.
+    let mitre: Vec<Mitre> = []
+    if !uniform { mitre.push(new_mitre(e, w, colors, k.x0, k.x1)) }
+    let color_px = premultiplied(color)
+    let scratch: Vec<u8> = Vec.filled(outer.cov.len(), 0u8)
+    for y in k.y0..k.y1 {
+        let o = shape_row(mut outer, y)
+        if o.a >= o.d { continue }
+        let cov = scratch.view_of_mut()
+        let left = o
+        let right = NOTHING
+        let i = if inner.len() > 0 { shape_row(mut inner[0], y) } else { NOTHING }
+        if i.a >= i.d {
+            copy_partial(o, outer.cov.view_of(), mut cov)
+        } else {
+            let split = i.b < i.c
+            left = partial(o.a, if split { i.b } else { o.d })
+            if split { right = partial(i.c, o.d) }
+            expand(o, outer.cov.view_of(), left.a, left.d, mut cov)
+            expand(o, outer.cov.view_of(), right.a, right.d, mut cov)
+            take_away(mut cov, inner[0].cov.view_of(), i.a, i.b)
+            take_away(mut cov, inner[0].cov.view_of(), i.c, i.d)
+        }
+        left = clip_row(mut k, y, left, mut cov)
+        right = clip_row(mut k, y, right, mut cov)
+        let (from, to) = row_bytes(c.w, y, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        if mitre.len() > 0 {
+            mitre_row(mut mitre[0], y, left.a, left.d, right.a, right.d)
+            paint_line(left, scratch.view_of(), mitre[0].line.view_of(), false, mut dst)
+            paint_line(right, scratch.view_of(), mitre[0].line.view_of(), false, mut dst)
+        } else {
+            paint_flat(left, scratch.view_of(), color_px, mut dst)
+            paint_flat(right, scratch.view_of(), color_px, mut dst)
+        }
+    }
+}
+
+/// The corner of the padding box inside a border's corner.
+priv fn shrunk(c: Corner, across: f32, down: f32) -> Corner {
+    let rx = c.rx - across
+    let ry = c.ry - down
+    if rx > 0.0 && ry > 0.0 { Corner { rx, ry } } else { round_corner(0.0) }
+}
+
+/// Subtracts `other` from the coverage of pixels `from..to`.
+priv fn take_away(mut cov: [u8], other: [u8], from: u64, to: u64) {
+    for i in from..to { cov[i] = if cov[i] > other[i] { cov[i] - other[i] } else { 0 } }
+}
+
+/// Draws straight RGBA8 pixels, `w` x `h`, with their top left corner at the whole pixel (x, y).
+/// `opaque` promises that every alpha is 255. Rows that `pixels` is too short for are left out.
+pub fn Canvas.image(mut c: Canvas, clip: view Clip, x: i32, y: i32, w: u32, h: u32, pixels: [u8], opaque: bool) {
+    if w == 0 { return }
+    let stride = w.to_u64() * 4
+    let rows = std.num.min<u64>(pixels.len() / stride, h.to_u64())
+    let .Some(area) = whole(x, y, w.to_i64(), rows.to_i64()) else { return }
+    let k = new_clipper(c.w, c.h, clip, area)
+    if clipper_empty(k) { return }
+    let width = (k.x1 - k.x0).to_u64()
+    let clipped = k.shapes.len() > 0
+    let scratch: Vec<u8> = Vec.filled(if clipped { width } else { 0 }, 0u8)
+    let line: Vec<u8> = Vec.filled(if clipped && !opaque { width * 4 } else { 0 }, 0u8)
+    let skip = (k.x0.to_i64() - x.to_i64()).to_u64() * 4
+    for py in k.y0..k.y1 {
+        let start = (py.to_i64() - y.to_i64()).to_u64() * stride + skip
+        let src = pixels[start..start + width * 4]
+        let (from, to) = row_bytes(c.w, py, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        if clipped {
+            let cov = scratch.view_of_mut()
+            let row = clip_row(mut k, py, Row { a: 0, b: 0, c: width, d: width }, mut cov)
+            if row.a >= row.d { continue }
+            if opaque {
+                paint_line(row, scratch.view_of(), src, true, mut dst)
+            } else {
+                premultiply_line(mut line.slice_mut(row.a * 4, row.d * 4), src[row.a * 4..row.d * 4])
+                paint_line(row, scratch.view_of(), line.view_of(), false, mut dst)
+            }
+        } else if opaque {
+            let _ = std.slice.copy_bytes(mut dst, src)
+        } else {
+            over_straight(mut dst, src)
+        }
+    }
+}
+
+/// The box of `w` x `h` whole pixels at (x, y), if it's near enough to matter.
+priv fn whole(x: i32, y: i32, w: i64, h: i64) -> Option<Extent> {
+    let far: i64 = 1_000_000
+    let x0 = x.to_i64()
+    let y0 = y.to_i64()
+    if x0.abs() > far || y0.abs() > far || w <= 0 || h <= 0 { return .None }
+    .Some(Extent {
+        x0: x0.to_f32(),
+        y0: y0.to_f32(),
+        x1: std.num.min<i64>(x0 + w, far).to_f32(),
+        y1: std.num.min<i64>(y0 + h, far).to_f32(),
+    })
+}
+
+/// Draws a mask in one color, with its origin at the whole pixel (x, y).
+pub fn Canvas.mask(mut c: Canvas, clip: view Clip, m: view Mask, x: i32, y: i32, color: base.Color) {
+    if color.a == 0 { return }
+    let left = x.to_i64() + m.left.to_i64()
+    let top = y.to_i64() + m.top.to_i64()
+    if left.abs() > 1_000_000 || top.abs() > 1_000_000 { return }
+    let .Some(area) = whole(left.to_i32(), top.to_i32(), m.w.to_i64(), m.h.to_i64()) else { return }
+    let k = new_clipper(c.w, c.h, clip, area)
+    if clipper_empty(k) { return }
+    let px = premultiplied(color)
+    let width = (k.x1 - k.x0).to_u64()
+    let clipped = k.shapes.len() > 0
+    let scratch: Vec<u8> = Vec.filled(if clipped { width } else { 0 }, 0u8)
+    let stride = m.w.to_u64()
+    let skip = (k.x0.to_i64() - left).to_u64()
+    for py in k.y0..k.y1 {
+        let start = (py.to_i64() - top).to_u64() * stride + skip
+        let src = m.coverage.view_of()[start..start + width]
+        let (from, to) = row_bytes(c.w, py, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        if clipped {
+            let cov = scratch.view_of_mut()
+            let _ = std.slice.copy_bytes(mut cov, src)
+            let row = clip_row(mut k, py, partial(0, width), mut cov)
+            paint_flat(row, scratch.view_of(), px, mut dst)
+        } else {
+            over_flat_cov(mut dst, src, px)
+        }
+    }
+}
+
+/// Multiplies in `opacity` and draws `layer`, which has the canvas's size, over it inside `area`.
+/// Pixels that `area` only touches are drawn whole: what's in the layer has its own soft edges.
+pub fn Canvas.layer(mut c: Canvas, layer: view Canvas, area: base.Rect, opacity: f32) {
+    let .Some(e) = extent(area) else { return }
+    let alpha = (std.f32.min(positive(opacity), 1.0) * 255.0 + 0.5).to_u32()
+    if alpha == 0 { return }
+    let k = whole_window(std.num.min<u32>(c.w, layer.w), std.num.min<u32>(c.h, layer.h))
+    narrow(mut k, e)
+    if clipper_empty(k) { return }
+    for y in k.y0..k.y1 {
+        let (from, to) = row_bytes(c.w, y, k.x0, k.x1)
+        let (layer_from, layer_to) = row_bytes(layer.w, y, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        let src = layer.pixels.view_of()[layer_from..layer_to]
+        if alpha == 255 { over_line(mut dst, src) } else { over_line_scaled(mut dst, src, alpha) }
+    }
+}
+
+/// Whether every pixel is opaque.
+@overflow(wrap)
+pub fn Canvas.is_opaque(c: Canvas) -> bool {
+    let pixels = c.pixels.view_of()
+    let n = pixels.len()
+    let at: u64 = 0
+    while at + 1024 <= n {
+        let all = std.simd.u32x4.splat(0xffff_ffff)
+        for i in 0..64u64 { all = all & std.simd.u32x4.load(pixels, at + i * 16) }
+        let (alpha, _) = alphas(all)
+        if alpha != 255 { return false }
+        at += 1024
+    }
+    while at + 4 <= n {
+        if pixels[at + 3] != 255 { return false }
+        at += 4
+    }
+    true
+}

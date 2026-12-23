@@ -1,0 +1,229 @@
+/// The pixel loops: source-over on premultiplied RGBA8, four pixels at a time. Pixels are handled
+/// as little-endian words, two channels per multiplication, and every product is rounded to the
+/// nearest byte. A result never carries into the next channel because color never exceeds alpha.
+namespace raster
+
+/// `p` times `k`/255.
+@overflow(wrap) @inline(always)
+priv fn scale_px(p: u32, k: u32) -> u32 {
+    let rb = (p & 0x00ff_00ff) * k + 0x0080_0080
+    let ga = ((p >> 8) & 0x00ff_00ff) * k + 0x0080_0080
+    (((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff) | ((ga + ((ga >> 8) & 0x00ff_00ff)) & 0xff00_ff00)
+}
+
+@overflow(wrap) @inline(always)
+priv fn over_px(s: u32, d: u32) -> u32 { s + scale_px(d, 255 - (s >> 24)) }
+
+/// [[scale_px]] of four pixels, each by its own factor.
+@overflow(wrap) @inline(always)
+priv fn scale4(p: simd<u32, 4>, k: simd<u32, 4>) -> simd<u32, 4> {
+    let low = std.simd.u32x4.splat(0x00ff_00ff)
+    let half = std.simd.u32x4.splat(0x0080_0080)
+    let eight = std.simd.u32x4.splat(8)
+    let rb = (p & low) * k + half
+    let ga = ((p >> eight) & low) * k + half
+    (((rb + ((rb >> eight) & low)) >> eight) & low) | ((ga + ((ga >> eight) & low)) & std.simd.u32x4.splat(0xff00_ff00))
+}
+
+@overflow(wrap) @inline(always)
+priv fn over4(s: simd<u32, 4>, d: simd<u32, 4>) -> simd<u32, 4> {
+    s + scale4(d, std.simd.u32x4.splat(255) - (s >> std.simd.u32x4.splat(24)))
+}
+
+/// Four coverage bytes, one per lane.
+@inline(always)
+priv fn widen4(w: u32) -> simd<u32, 4> {
+    std.simd.u32x4.from_array([w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, w >> 24])
+}
+
+/// The bitwise and of four pixels' alphas is in the top byte, and so is their or.
+@inline(always)
+priv fn alphas(v: simd<u32, 4>) -> (u32, u32) {
+    let a = std.simd.u32x4.to_array(v)
+    ((a[0] & a[1] & a[2] & a[3]) >> 24, (a[0] | a[1] | a[2] | a[3]) >> 24)
+}
+
+/// Straight color as a premultiplied pixel.
+priv fn premultiplied(c: base.Color) -> u32 {
+    let a = c.a.to_u32()
+    let rgb = c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16)
+    scale_px(rgb, a) | (a << 24)
+}
+
+@overflow(wrap)
+priv fn fill_px(mut dst: [u8], color: u32) {
+    let v = std.simd.u32x4.splat(color)
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        std.simd.u32x4.store(v, mut dst, at)
+        at += 16
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut dst, at, color)
+        at += 4
+    }
+}
+
+/// Draws one color over `dst`.
+@overflow(wrap)
+priv fn over_flat(mut dst: [u8], color: u32) {
+    let a = color >> 24
+    if a == 255 {
+        fill_px(mut dst, color)
+        return
+    }
+    if a == 0 { return }
+    let v = std.simd.u32x4.splat(color)
+    let keep = std.simd.u32x4.splat(255 - a)
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        std.simd.u32x4.store(v + scale4(std.simd.u32x4.load(dst, at), keep), mut dst, at)
+        at += 16
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut dst, at, over_px(color, std.bytes.load_u32_le(dst, at)))
+        at += 4
+    }
+}
+
+/// Draws one color over `dst` through a coverage byte per pixel.
+@overflow(wrap)
+priv fn over_flat_cov(mut dst: [u8], cov: [u8], color: u32) {
+    let v = std.simd.u32x4.splat(color)
+    let opaque = color >> 24 == 255
+    let n = cov.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = std.bytes.load_u32_le(cov, i)
+        if w != 0 {
+            if w == 0xffff_ffff && opaque {
+                std.simd.u32x4.store(v, mut dst, i * 4)
+            } else {
+                std.simd.u32x4.store(over4(scale4(v, widen4(w)), std.simd.u32x4.load(dst, i * 4)), mut dst, i * 4)
+            }
+        }
+        i += 4
+    }
+    while i < n {
+        let k = cov[i].to_u32()
+        if k != 0 {
+            std.bytes.store_u32_le_slice(mut dst, i * 4, over_px(scale_px(color, k), std.bytes.load_u32_le(dst, i * 4)))
+        }
+        i += 1
+    }
+}
+
+/// Draws the premultiplied pixels `src` over `dst`.
+@overflow(wrap)
+priv fn over_line(mut dst: [u8], src: [u8]) {
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        let s = std.simd.u32x4.load(src, at)
+        let (all, some) = alphas(s)
+        if all == 255 {
+            std.simd.u32x4.store(s, mut dst, at)
+        } else if some != 0 {
+            std.simd.u32x4.store(over4(s, std.simd.u32x4.load(dst, at)), mut dst, at)
+        }
+        at += 16
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut dst, at, over_px(std.bytes.load_u32_le(src, at), std.bytes.load_u32_le(dst, at)))
+        at += 4
+    }
+}
+
+/// [[over_line]] with everything multiplied by `k`/255 first.
+@overflow(wrap)
+priv fn over_line_scaled(mut dst: [u8], src: [u8], k: u32) {
+    let factor = std.simd.u32x4.splat(k)
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        let s = std.simd.u32x4.load(src, at)
+        let (_, some) = alphas(s)
+        if some != 0 { std.simd.u32x4.store(over4(scale4(s, factor), std.simd.u32x4.load(dst, at)), mut dst, at) }
+        at += 16
+    }
+    while at + 4 <= n {
+        let s = scale_px(std.bytes.load_u32_le(src, at), k)
+        std.bytes.store_u32_le_slice(mut dst, at, over_px(s, std.bytes.load_u32_le(dst, at)))
+        at += 4
+    }
+}
+
+/// [[over_line]] through a coverage byte per pixel.
+@overflow(wrap)
+priv fn over_line_cov(mut dst: [u8], src: [u8], cov: [u8]) {
+    let n = cov.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = std.bytes.load_u32_le(cov, i)
+        if w != 0 {
+            let s = scale4(std.simd.u32x4.load(src, i * 4), widen4(w))
+            std.simd.u32x4.store(over4(s, std.simd.u32x4.load(dst, i * 4)), mut dst, i * 4)
+        }
+        i += 4
+    }
+    while i < n {
+        let s = scale_px(std.bytes.load_u32_le(src, i * 4), cov[i].to_u32())
+        std.bytes.store_u32_le_slice(mut dst, i * 4, over_px(s, std.bytes.load_u32_le(dst, i * 4)))
+        i += 1
+    }
+}
+
+/// Straight pixels to premultiplied ones: scaling (r, g, b, 255) by alpha leaves alpha as it was.
+@overflow(wrap) @inline(always)
+priv fn premultiply4(s: simd<u32, 4>) -> simd<u32, 4> {
+    scale4(s | std.simd.u32x4.splat(0xff00_0000), s >> std.simd.u32x4.splat(24))
+}
+
+@inline(always)
+priv fn premultiply_px(s: u32) -> u32 { scale_px(s | 0xff00_0000, s >> 24) }
+
+/// Draws straight pixels over `dst`.
+@overflow(wrap)
+priv fn over_straight(mut dst: [u8], src: [u8]) {
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        let s = std.simd.u32x4.load(src, at)
+        let (all, some) = alphas(s)
+        if all == 255 {
+            std.simd.u32x4.store(s, mut dst, at)
+        } else if some != 0 {
+            std.simd.u32x4.store(over4(premultiply4(s), std.simd.u32x4.load(dst, at)), mut dst, at)
+        }
+        at += 16
+    }
+    while at + 4 <= n {
+        let s = premultiply_px(std.bytes.load_u32_le(src, at))
+        std.bytes.store_u32_le_slice(mut dst, at, over_px(s, std.bytes.load_u32_le(dst, at)))
+        at += 4
+    }
+}
+
+/// Premultiplies `src` into `dst`.
+@overflow(wrap)
+priv fn premultiply_line(mut dst: [u8], src: [u8]) {
+    let n = dst.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        std.simd.u32x4.store(premultiply4(std.simd.u32x4.load(src, at)), mut dst, at)
+        at += 16
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut dst, at, premultiply_px(std.bytes.load_u32_le(src, at)))
+        at += 4
+    }
+}
+
+/// `a` times `b`/255, rounded to nearest.
+@overflow(wrap) @inline(always)
+priv fn times(a: u8, b: u8) -> u8 {
+    let t = a.to_u32() * b.to_u32() + 128
+    ((t + (t >> 8)) >> 8).to_u8()
+}

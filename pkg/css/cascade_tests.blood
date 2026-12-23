@@ -1,0 +1,287 @@
+namespace css
+
+/// The color of `target` in a tree where sibling `div`s 1 to 5 of the root have classes `n1` to
+/// `n5`, and `n3` holds `<p class="deep x"><b id="leaf"></b></p>` after a text.
+priv fn matched(selector: str) -> Vec<str> fails { TreeError } {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "section#top", "")
+    let names: Vec<str> = ["top"]
+    for i in 1..6u32 {
+        let _ = put_words(mut d, root, "text")
+        let box = put(mut d, root, "div.n$i.x", "")
+        names.push("text")
+        names.push("n$i")
+        if i == 3 {
+            let _ = put_words(mut d, box, "text")
+            let p = put(mut d, box, "p.deep.x", "")
+            let _ = put(mut d, p, "b#leaf", "")
+            names.push("text")
+            names.push("deep")
+            names.push("leaf")
+        }
+    }
+    let styles = styled("$selector{order:1}", d)?
+    [names[i].clone() for i in 0..names.len() if styles.of[i].order == 1]
+}
+
+test "simple selectors" {
+    assert matched("div")? == ["n1", "n2", "n3", "n4", "n5"] && matched("DIV.n2")? == ["n2"] && matched("#leaf")? == ["leaf"]
+    assert matched("*")?.len() == 8 && matched(".x.deep")? == ["deep"] && matched(".N1")?.is_empty() && matched("*.n1")? == ["n1"]
+    assert matched(":root")? == ["top"] && matched(".n1, .n4 ,b")? == ["n1", "leaf", "n4"]
+}
+
+test "combinators" {
+    assert matched("section b")? == ["leaf"] && matched("section > b")?.is_empty() && matched("div>p")? == ["deep"]
+    assert matched(".n2 + div")? == ["n3"] && matched(".n2 ~ div")? == ["n3", "n4", "n5"] && matched(".n1 + .n3")?.is_empty()
+    assert matched(".n1 ~ .n3 > .deep b")? == ["leaf"] && matched("section > .x b")? == ["leaf"] && matched(".x .x")? == ["deep"]
+    // The nearest `.x` isn't a child of the section, so the search has to go on.
+    assert matched("section > .x #leaf")? == ["leaf"] && matched("p div b")?.is_empty()
+}
+
+test "positions count elements only" {
+    assert matched("div:first-child")? == ["n1"] && matched("div:last-child")? == ["n5"] && matched("p:only-child")? == ["deep"]
+    assert matched("div:nth-child(odd)")? == ["n1", "n3", "n5"] && matched("div:nth-child( 2n )")? == ["n2", "n4"]
+    assert matched("div:nth-child(3n+1)")? == ["n1", "n4"] && matched("div:nth-child(3n - 1)")? == ["n2", "n5"]
+    assert matched("div:nth-child(-n + 2)")? == ["n1", "n2"] && matched("div:nth-child(4)")? == ["n4"] && matched("div:nth-child(n+4)")? == ["n4", "n5"]
+    assert matched("div:nth-last-child(2)")? == ["n4"] && matched("div:nth-child(0n)")?.is_empty() && matched("div:nth-child(99999999999n)")?.is_empty()
+}
+
+test "negation and alternatives" {
+    assert matched("div:not(.n1)")? == ["n2", "n3", "n4", "n5"] && matched("div:not(.n1, .n2):not(:last-child)")? == ["n3", "n4"]
+    assert matched(":is(.n1, p) ")? == ["n1", "deep"] && matched(":where(.n3 > p) > b")? == ["leaf"] && matched("div:is(p)")?.is_empty()
+    assert matched("div:not(:is(.n1, .n2, .n3 , .n4))")? == ["n5"]
+}
+
+test "selectors that can't be decided are reported, invalid ones drop the rule" {
+    assert matched(".n1:hover, .n2")? == ["n2"] && matched(".n1::before,.n2")? == ["n2"] && matched("[href],.n2")? == ["n2"]
+    assert matched(".n1:not(:hover)")? == ["n1"]
+    assert ignored(".a:hover, .b, a[href='x,y'] b{order:1}") == [".a:hover", "a[href='x,y'] b"]
+    for bad in ["..a", ".a,,.b", ".a,", "> .a", ".a >", ".a > > .b", "#1", ".1a", ".a:", ".a:not()", "&.a", "a!b", ".a:is(.b,)"] {
+        assert matched("$bad,.n2")?.is_empty()
+        assert ignored("$bad{order:1}").len() == 1
+    }
+}
+
+test "long selector chains match without trying every path" {
+    let d = new_doc()
+    let at = put(mut d, ROOT, "div", "")
+    for _ in 0..2000u32 { at = put(mut d, at, "div", "") }
+    let css: str = "span "
+    for _ in 0..60u32 { css.push("div ") }
+    let styles = styled("$css{order:1} .q > ${css}{order:1}", d)?
+    assert styles.of[2000].order == 0
+}
+
+priv fn winner(css: str, style: str) -> u8 fails { TreeError } {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "")
+    let _ = put(mut d, root, "p#i.a.b", style)
+    let styles = styled(css, d)?
+    styles.of[1].color.r
+}
+
+test "specificity, order, importance and inline styles" {
+    assert winner(".a{color:#010000}p{color:#020000}", "")? == 1 && winner(".a{color:#010000}.b{color:#020000}", "")? == 2
+    assert winner("#i{color:#010000}.a.b.b.b{color:#020000}", "")? == 1 && winner("div p{color:#010000}p{color:#020000}", "")? == 1
+    assert winner("#i{color:#010000}", "color:#030000")? == 3 && winner(".a{color:#010000!important}#i{color:#020000}", "color:#030000")? == 1
+    assert winner(".a{color:#010000 ! important}", "color:#030000!important")? == 3
+    assert winner(":is(#x,.a){color:#010000}.a.b{color:#020000}", "")? == 1 && winner(":where(#i){color:#010000}p{color:#020000}", "")? == 2
+    assert winner("p:not(#x){color:#010000}.a.b{color:#020000}", "")? == 1 && winner(".a{color:#010000;color:nope}", "")? == 1
+    // One rule, two of whose selectors match, counts with the stronger.
+    assert winner("p,#i{color:#010000}.a{color:#020000}", "")? == 1
+}
+
+test "a later shorthand resets, an earlier one doesn't" {
+    assert one("margin-top:1px;margin:2px")?.margin.top == len(2.0, 0.0) && one("margin:2px;margin-top:1px")?.margin.top == len(1.0, 0.0)
+    assert one("margin:2px!important;margin-top:1px")?.margin.top == len(2.0, 0.0)
+}
+
+test "em and rem follow the font size, whichever comes first" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "font-size:20px;width:1rem")
+    let child = put(mut d, root, "div", "width:2em;font-size:1.5em;height:2rem;margin:10%")
+    let _ = put(mut d, child, "div", "font-size:50%;width:1em;padding:calc(1em + 1rem)")
+    let _ = put(mut d, child, "div", "font-size:larger;height:calc(1em * 2)")
+    let styles = styled("", d)?
+    assert styles.of[0].width == len(20.0, 0.0)
+    assert styles.of[1].text.size == 30.0 && styles.of[1].width == len(60.0, 0.0) && styles.of[1].height == len(40.0, 0.0)
+    assert styles.of[2].text.size == 15.0 && styles.of[2].width == len(15.0, 0.0) && styles.of[2].padding.top == len(35.0, 0.0)
+    assert styles.of[3].text.size == 36.0 && styles.of[3].height == len(72.0, 0.0)
+}
+
+test "line height inherits as a factor, or as a length" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "font-size:20px;line-height:1.5")
+    let _ = put(mut d, root, "div", "font-size:40px")
+    let fixed = put(mut d, root, "div", "line-height:150%")
+    let _ = put(mut d, fixed, "div", "font-size:40px")
+    let _ = put(mut d, fixed, "div", "line-height:normal")
+    let _ = put_words(mut d, root, "x")
+    let styles = styled("", d)?
+    assert [s.text.line_height for s in styles.of] == [30.0f32, 60.0, 30.0, 30.0, -1.0, 30.0]
+}
+
+test "bolder and lighter depend on the parent" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "font-weight:300")
+    let a = put(mut d, root, "div", "font-weight:bolder")
+    let b = put(mut d, a, "div", "font-weight:bolder")
+    let c = put(mut d, b, "div", "font-weight:bolder")
+    let e = put(mut d, c, "div", "font-weight:lighter")
+    let _ = put(mut d, e, "div", "font-weight:lighter")
+    let styles = styled("", d)?
+    assert [s.text.weight for s in styles.of] == [300.0f32, 400.0, 700.0, 900.0, 700.0, 400.0]
+}
+
+test "text takes the inherited values and nothing else" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "color:red;text-align:center;white-space:pre;word-break:break-all;text-transform:uppercase;font:italic 700 20px A;margin:1px;border:1px solid;background:red;opacity:.5;order:3;text-decoration:underline")
+    let _ = put_words(mut d, root, "x")
+    let _ = put(mut d, root, "span", "")
+    let styles = styled("", d)?
+    for i in 1..3u64 {
+        let s = styles.of[i].clone()
+        assert s.text == styles.of[0].text && s.color == rgb(255, 0, 0) && s.align == base.TextAlign.Center
+        assert s.white_space == base.WhiteSpace.Pre && s.word_break == base.WordBreak.All
+        assert s.margin == Edges.all(ZERO) && s.border == Edges.all(0.0f32) && s.background == base.TRANSPARENT && s.opacity == 1.0 && s.order == 0
+        assert s.display == Display.Inline && s.decoration == Decoration.None
+    }
+}
+
+test "inherit, initial and unset" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "color:red;width:5px;border:2px solid blue;grid-template-columns:1px 2px;background:linear-gradient(red,blue);font-size:20px")
+    let _ = put(mut d, root, "p", "color:initial;width:inherit;border:inherit;grid-template-columns:inherit;background:inherit;font-size:initial;margin:unset")
+    let _ = put(mut d, root, "p", "color:unset;width:unset;border:unset;font:unset")
+    let styles = styled("", d)?
+    let a = styles.of[1].clone()
+    assert a.color == base.BLACK && a.width == len(5.0, 0.0) && a.border == Edges.all(2.0f32) && a.border_color.top == rgb(0, 0, 255)
+    assert a.columns.len() == 2 && a.gradients.len() == 1 && a.text.size == 16.0 && a.margin == Edges.all(ZERO)
+    let b = styles.of[2].clone()
+    assert b.color == rgb(255, 0, 0) && b.width == AUTO && b.border == Edges.all(0.0f32) && b.border_color.top == rgb(255, 0, 0) && b.text.size == 20.0
+}
+
+test "custom properties inherit and fill in values" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "--c:red;--w:10px;--W:7px;--pad:1px 2px;--b:2px solid")
+    let _ = put(mut d, root, "div", "color:var(--c);width:var(--w);height:var(--W);padding:var(--pad);border:var(--b) var( --c );margin:var(--none,3px) calc(var(--w)*2)")
+    let own = put(mut d, root, "div", "--c:blue;--w: initial")
+    let _ = put(mut d, own, "div", "color:var(--c);width:var(--w,5px);height:var(--w)")
+    let styles = styled("", d)?
+    let a = styles.of[1].clone()
+    assert a.color == rgb(255, 0, 0) && a.width == len(10.0, 0.0) && a.height == len(7.0, 0.0)
+    assert a.padding.right == len(2.0, 0.0) && a.border == Edges.all(2.0f32) && a.border_color.left == rgb(255, 0, 0)
+    assert a.margin.top == len(3.0, 0.0) && a.margin.left == len(20.0, 0.0)
+    let b = styles.of[3].clone()
+    assert b.color == rgb(0, 0, 255) && b.width == len(5.0, 0.0) && b.height == AUTO
+}
+
+test "a value that turns out invalid unsets the property" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "color:red;--n:12")
+    let _ = put(mut d, root, "div", "width:1px;width:var(--n);color:blue;color:var(--none);margin:1px;margin:var(--n) 2px;height:var(--none,);opacity:var(n)")
+    let styles = styled("", d)?
+    let s = styles.of[1].clone()
+    assert s.width == AUTO && s.color == rgb(255, 0, 0) && s.margin == Edges.all(ZERO) && s.height == AUTO && s.opacity == 1.0
+}
+
+test "references between custom properties, in any order" {
+    let css = ".a{--a:var(--b) var(--c);--b:1px;--c:var(--d,9px);--d:var(--b);padding:var(--a)}"
+    let d = new_doc()
+    let _ = put(mut d, ROOT, "div.a", "")
+    assert styled(css, d)?.of[0].padding == Edges.all(len(1.0, 0.0))
+    // Values are fixed where they are declared.
+    let e = new_doc()
+    let root = put(mut e, ROOT, "div", "--b:1px;--a:var(--b)")
+    let _ = put(mut e, root, "div", "--b:2px;width:var(--a)")
+    assert styled("", e)?.of[1].width == len(1.0, 0.0)
+}
+
+test "cycles are invalid, and what only refers to them is not" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "--a:1px;--s:1px")
+    let _ = put(mut d, root, "div", "--a:var(--b,2px);--b:var(--c,3px);--c:var(--a,4px);--s:var(--s,5px);--t:var(--a,6px);width:var(--a,7px);height:var(--s,8px);top:var(--t);left:var(--c,9px)")
+    let s = styled("", d)?.of[1].clone()
+    assert s.width == len(7.0, 0.0) && s.height == len(8.0, 0.0) && s.inset.top == len(6.0, 0.0) && s.inset.left == len(9.0, 0.0)
+}
+
+test "exponential expansion stops at a limit" {
+    let style: str = "--v0:1px 1px 1px 1px"
+    for i in 1..40u32 { style.push(";--v$i:var(--v${i - 1}) var(--v${i - 1})") }
+    let d = new_doc()
+    let _ = put(mut d, ROOT, "div", "$style;margin:var(--v39,2px);padding:var(--v0)")
+    let s = styled("", d)?.of[0].clone()
+    assert s.margin.top == len(2.0, 0.0) && s.padding.top == len(1.0, 0.0)
+}
+
+test "a long chain of references resolves" {
+    let style: str = "--v0:3px"
+    for i in 1..5000u32 { style.push(";--v$i:var(--v${i - 1})") }
+    let d = new_doc()
+    let _ = put(mut d, ROOT, "div", "$style;width:var(--v4999)")
+    assert styled("", d)?.of[0].width == len(3.0, 0.0)
+}
+
+test "flex and grid items and absolute boxes become blocks" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "span", "")
+    let flex = put(mut d, root, "div", "display:flex")
+    for style in ["", "display:inline-block", "display:grid", "display:none"] { let _ = put(mut d, flex, "span", style) }
+    let _ = put_words(mut d, flex, "x")
+    let _ = put(mut d, root, "span", "position:absolute")
+    let _ = put(mut d, root, "span", "")
+    let styles = styled("", d)?
+    assert [s.display for s in styles.of] == [
+        Display.Block, .Flex, .Block, .Block, .Grid, .None, .Inline, .Block, .Inline,
+    ]
+}
+
+test "elements look like in a browser before any stylesheet" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "")
+    for tag in ["p", "h1", "h6", "b", "i", "small", "u", "s", "a", "img", "ul", "li", "hr", "br", "pre", "SECTION", "blockquote", "style"] {
+        let _ = put(mut d, root, tag, "")
+    }
+    let list = put(mut d, root, "ol", "")
+    let item = put(mut d, list, "li", "")
+    let _ = put(mut d, item, "ul", "")
+    let styles = styled("", d)?
+    let of = styles.of.clone()
+    let displays = [s.display for s in of]
+    assert displays[0..12].eq([Display.Block, .Block, .Block, .Block, .Inline, .Inline, .Inline, .Inline, .Inline, .Inline, .Inline, .Block])
+    assert displays[12..19].eq([Display.Block, .Block, .Inline, .Block, .Block, .Block, .None])
+    assert of[1].margin == Edges { top: len(16.0, 0.0), right: ZERO, bottom: len(16.0, 0.0), left: ZERO }
+    assert of[2].text.size == 32.0 && of[2].text.weight == 700.0 && near(of[2].margin.top.px, 21.44)
+    assert near(of[3].text.size, 10.72) && near(of[3].margin.top.px, 24.9776)
+    assert of[4].text.weight == 700.0 && of[5].text.italic && near(of[6].text.size, 13.33333)
+    assert of[7].decoration == Decoration.Underline && of[8].decoration == Decoration.LineThrough
+    assert of[9].color == rgb(0, 0, 238) && of[9].decoration == Decoration.Underline
+    assert of[11].padding.left == len(40.0, 0.0) && of[11].margin.top == len(16.0, 0.0)
+    assert of[13].border == Edges.all(1.0f32) && of[13].margin.left == AUTO && of[13].border_color.top == rgb(128, 128, 128)
+    assert of[15].white_space == base.WhiteSpace.Pre && styles.families[of[15].text.families] == ["monospace"]
+    assert of[17].margin.left == len(40.0, 0.0)
+    // A list in a list has no margins.
+    assert of[19].margin.top == len(16.0, 0.0) && of[21].margin.top == ZERO && of[21].padding.left == len(40.0, 0.0)
+}
+
+test "font families are listed once" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "")
+    let _ = put(mut d, root, "p.a", "")
+    let _ = put(mut d, root, "p.b", "")
+    let _ = put(mut d, root, "p", "font-family:\"Inter\",sans-serif")
+    let styles = styled(".a{font-family:Inter,sans-serif}.b{font-family:Inter, sans-serif}", d)?
+    assert [s.text.families for s in styles.of] == [0u32, 1, 1, 1]
+    assert styles.families == [[], ["Inter", "sans-serif"]]
+}
+
+test "a sheet can be used for several trees and sizes" {
+    let sheet = Sheet.parse("@media (min-width:500px){.a{width:50vw}}")
+    let d = new_doc()
+    let _ = put(mut d, ROOT, "div.a", "")
+    let wire = wire_of(d)
+    let tree = Tree.read(wire)?
+    assert sheet.compute(tree, CARD).of[0].width == len(600.0, 0.0)
+    assert sheet.compute(tree, base.Size { w: 400.0, h: 1.0 }).of[0].width == AUTO
+    assert sheet.compute(tree, base.Size { w: 500.0, h: 1.0 }).of[0].width == len(250.0, 0.0)
+}

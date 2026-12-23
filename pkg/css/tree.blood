@@ -1,0 +1,86 @@
+/// The element tree, as the host sends it.
+namespace css
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Element, Text }
+
+/// Byte range in [[Tree.bytes]].
+@derive(Copy, Eq, Show)
+pub struct Slice { pub start: u32, pub end: u32 }
+
+/// `parent` is u32.MAX for the root. A text node's characters are in `text`; an element's `src` is
+/// an `<img>`'s, and is empty for the others.
+@derive(Copy)
+pub struct Node { pub kind: Kind, pub parent: u32, pub tag: Slice, pub id: Slice, pub class: Slice, pub style: Slice, pub src: Slice, pub text: Slice }
+
+/// Nodes in document order, so a parent comes before its children.
+pub struct Tree { pub nodes: Vec<Node>, pub bytes: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum TreeError { Malformed }
+
+/// More than any card has; keeps a hostile tree from exhausting memory in later stages.
+pub const MAX_NODES: u32 = 100_000
+
+priv const HEADER_BYTES: u64 = 12
+priv const NODE_BYTES: u64 = 48
+
+/// Little-endian; the caller has checked that `at + 4` is in range.
+@inline
+priv fn read_u32(wire: [u8], at: u64) -> u32 {
+    wire[at].to_u32() | (wire[at + 1].to_u32() << 8) | (wire[at + 2].to_u32() << 16) | (wire[at + 3].to_u32() << 24)
+}
+
+priv fn read_slice(wire: [u8], at: u64, size: u64) -> Slice fails { TreeError } {
+    let start = read_u32(wire, at)
+    let end = start.to_u64() + read_u32(wire, at + 4).to_u64()
+    if end > size { fail TreeError.Malformed }
+    Slice { start, end: end.to_u32() }
+}
+
+/// Reads the wire format: little-endian u32s `"PLT1"`, node count, byte count; then 12 u32s per
+/// node: kind (0 element, 1 text), parent, and start and length of tag, id, class, style, and src
+/// (for an element) or text (for a text node); then the UTF-8 bytes.
+///
+/// There is exactly one root, the first node, and only elements have children.
+pub fn Tree.read(wire: [u8]) -> Tree fails { TreeError } {
+    if wire.len() < HEADER_BYTES || !wire[0..4].eq(b"PLT1") { fail TreeError.Malformed }
+    let count = read_u32(wire, 4)
+    let size = read_u32(wire, 8).to_u64()
+    if count == 0 || count > MAX_NODES { fail TreeError.Malformed }
+    let text_at = HEADER_BYTES + count.to_u64() * NODE_BYTES
+    if wire.len() != text_at + size { fail TreeError.Malformed }
+
+    let none = Slice { start: 0, end: 0 }
+    let nodes: Vec<Node> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        let at = HEADER_BYTES + i.to_u64() * NODE_BYTES
+        let kind: Kind = match read_u32(wire, at) {
+            0 => .Element,
+            1 => .Text,
+            _ => fail TreeError.Malformed,
+        }
+        let parent = read_u32(wire, at + 4)
+        if i == 0 {
+            if parent != std.u32.MAX { fail TreeError.Malformed }
+        } else if parent >= i || nodes[parent].kind != Kind.Element {
+            fail TreeError.Malformed
+        }
+        let content = read_slice(wire, at + 40, size)?
+        nodes.push(Node {
+            kind,
+            parent,
+            tag: read_slice(wire, at + 8, size)?,
+            id: read_slice(wire, at + 16, size)?,
+            class: read_slice(wire, at + 24, size)?,
+            style: read_slice(wire, at + 32, size)?,
+            src: if kind == Kind.Element { content } else { none },
+            text: if kind == Kind.Text { content } else { none },
+        })
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(size)
+    bytes.push_bytes(wire[text_at..])
+    Tree { nodes: move nodes, bytes: move bytes }
+}
+
+pub fn Tree.of(t: Tree, s: Slice) -> [u8] { t.bytes.view_of()[s.start.to_u64()..s.end.to_u64()] }

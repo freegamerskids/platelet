@@ -1,0 +1,305 @@
+/// Paints a layout in CSS order: a box, what flows in it, then what is positioned.
+namespace platelet
+
+priv const NONE: u32 = 0xffff_ffff
+/// Boxes nested deeper than this aren't drawn.
+priv const MAX_DEPTH: u32 = 400
+
+/// What painting reads: the laid-out tree and links to walk it.
+priv struct Scene {
+    first: Vec<u32>
+    next: Vec<u32>
+    /// Per node, its first entry in the layout's `texts`, then per text the next one.
+    text_first: Vec<u32>
+    text_next: Vec<u32>
+    scale: f32
+}
+
+/// A positioned box waits until everything that flows has been painted.
+priv struct Deferred { node: u32, clip: raster.Clip }
+
+priv fn Scene.new(tree: css.Tree, boxes: layout.Layout, scale: f32) -> Scene {
+    let n = tree.nodes.len()
+    let s = Scene { first: Vec.filled(n, NONE), next: Vec.filled(n, NONE), text_first: Vec.filled(n, NONE), text_next: Vec.filled(boxes.texts.len(), NONE), scale }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let parent = tree.nodes[i].parent
+        if parent == NONE { continue }
+        s.next[i] = s.first[parent]
+        s.first[parent] = i.to_u32()
+    }
+    let t = boxes.texts.len()
+    while t > 0 {
+        t -= 1
+        let node = boxes.texts[t].node.to_u64()
+        s.text_next[t] = s.text_first[node]
+        s.text_first[node] = t.to_u32()
+    }
+    s
+}
+
+/// The device pixels of a box, its edges on whole pixels as in browsers.
+priv fn snapped(x: f32, y: f32, w: f32, h: f32, scale: f32) -> base.Rect {
+    let x0 = (x * scale).round()
+    let y0 = (y * scale).round()
+    base.Rect { x: x0, y: y0, w: ((x + w) * scale).round() - x0, h: ((y + h) * scale).round() - y0 }
+}
+
+priv fn copy_of(c: view raster.Clip) -> raster.Clip { raster.Clip { bounds: c.bounds, rounded: c.rounded.clone() } }
+
+priv fn intersect(a: base.Rect, b: base.Rect) -> base.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    base.Rect { x, y, w: std.f32.max(std.f32.min(a.x + a.w, b.x + b.w) - x, 0.0), h: std.f32.max(std.f32.min(a.y + a.h, b.y + b.h) - y, 0.0) }
+}
+
+priv fn radii_of(style: view css.Style, b: layout.Box, scale: f32) -> raster.Radii {
+    let r = style.radius
+    raster.Radii {
+        tl: std.f32.max(r.top.of(b.w, 0.0) * scale, 0.0), tr: std.f32.max(r.right.of(b.w, 0.0) * scale, 0.0),
+        br: std.f32.max(r.bottom.of(b.w, 0.0) * scale, 0.0), bl: std.f32.max(r.left.of(b.w, 0.0) * scale, 0.0),
+    }
+}
+
+priv fn shrunk(r: raster.Radii, by: f32) -> raster.Radii {
+    raster.Radii { tl: std.f32.max(r.tl - by, 0.0), tr: std.f32.max(r.tr - by, 0.0), br: std.f32.max(r.br - by, 0.0), bl: std.f32.max(r.bl - by, 0.0) }
+}
+
+priv fn is_square(r: raster.Radii) -> bool { r == raster.SQUARE }
+
+/// Scales radii that overlap, so that clips and fills agree on them.
+priv fn fitted(r: raster.Radii, box: base.Rect) -> raster.Radii {
+    let f = 1.0f32
+    for (sum, side) in [(r.tl + r.tr, box.w), (r.bl + r.br, box.w), (r.tl + r.bl, box.h), (r.tr + r.br, box.h)] {
+        if sum > side && sum > 0.0 { f = std.f32.min(f, side / sum) }
+    }
+    if f >= 1.0 { return r }
+    raster.Radii { tl: r.tl * f, tr: r.tr * f, br: r.br * f, bl: r.bl * f }
+}
+
+priv fn stops_of(stops: [css.Stop]) -> Vec<raster.Stop> {
+    let out: Vec<raster.Stop> = Vec.with_capacity(stops.len())
+    for s in stops { out.push(raster.Stop { color: s.color, at: s.at }) }
+    out
+}
+
+priv fn paint_of(g: view css.Gradient, box: base.Rect) -> raster.Paint {
+    match g {
+        .Linear { angle, stops } => {
+            let a = angle * 0.017453292
+            let (sin, cos) = (a.sin(), a.cos())
+            // The line is just long enough for the corners to get the end colors.
+            let half = ((box.w * sin).abs() + (box.h * cos).abs()) * 0.5
+            let cx = box.x + box.w * 0.5
+            let cy = box.y + box.h * 0.5
+            .Linear { x0: cx - sin * half, y0: cy + cos * half, x1: cx + sin * half, y1: cy - cos * half, stops: stops_of(stops) }
+        },
+        .Radial { x, y, circle, stops } => {
+            let cx = box.x + box.w * x
+            let cy = box.y + box.h * y
+            // farthest-corner, the default size.
+            let dx = std.f32.max(cx - box.x, box.x + box.w - cx)
+            let dy = std.f32.max(cy - box.y, box.y + box.h - cy)
+            let r = (dx * dx + dy * dy).sqrt()
+            .Radial { x: cx, y: cy, rx: if circle { r } else { dx * 1.4142135 }, ry: if circle { r } else { dy * 1.4142135 }, stops: stops_of(stops) }
+        },
+    }
+}
+
+pub fn Renderer.paint(mut r: Renderer, tree: css.Tree, styles: css.Styles, boxes: layout.Layout, sources: [Option<u64>], scale: f32) {
+    if tree.nodes.len() == 0 { return }
+    let scene = Scene.new(tree, boxes, scale)
+    let clip = raster.Clip { bounds: base.Rect { x: 0.0, y: 0.0, w: r.canvas.w.to_f32(), h: r.canvas.h.to_f32() }, rounded: [] }
+    r.paint_context(tree, styles, boxes, sources, scene, 0, clip, 0)
+}
+
+/// Paints a box and all it holds, through a layer if it is translucent.
+priv fn Renderer.paint_context(mut r: Renderer, tree: css.Tree, styles: css.Styles, boxes: layout.Layout, sources: [Option<u64>], scene: view Scene, node: u32, clip: view raster.Clip, depth: u32) {
+    let opacity = styles.of[node].opacity
+    if opacity <= 0.0 || depth > MAX_DEPTH { return }
+    let under: Option<raster.Canvas> = .None
+    if opacity < 1.0 { under = .Some(std.mem.replace<raster.Canvas>(mut r.canvas, raster.Canvas.new(r.canvas.w, r.canvas.h))) }
+    let later: Vec<Deferred> = []
+    r.paint_flow(tree, styles, boxes, sources, scene, node, clip, mut later, depth)
+    for d in later { r.paint_context(tree, styles, boxes, sources, scene, d.node, d.clip, depth + 1) }
+    if under is .Some(canvas) {
+        let layer = std.mem.replace<raster.Canvas>(mut r.canvas, move canvas)
+        r.canvas.layer(layer, clip.bounds, opacity)
+    }
+}
+
+priv fn Renderer.paint_flow(mut r: Renderer, tree: css.Tree, styles: css.Styles, boxes: layout.Layout, sources: [Option<u64>], scene: view Scene, node: u32, clip: view raster.Clip, mut later: Vec<Deferred>, depth: u32) {
+    let style = styles.of.view_of()[node]
+    if tree.nodes[node].kind == .Text || style.display == .None || depth > MAX_DEPTH { return }
+    let b = boxes.boxes[node]
+    let box = snapped(b.x, b.y, b.w, b.h, scene.scale)
+    let radii = fitted(radii_of(style, b, scene.scale), box)
+    if box.w > 0.0 && box.h > 0.0 { r.paint_box(style, clip, box, radii, scene.scale) }
+    if sources[node] is .Some(i) { r.paint_image(i, style, clip, b, radii, scene.scale) }
+
+    let inner: Option<raster.Clip> = .None
+    if style.clip {
+        let e = style.border
+        let padding = snapped(b.x + e.left, b.y + e.top, b.w - e.left - e.right, b.h - e.top - e.bottom, scene.scale)
+        let c = raster.Clip { bounds: intersect(clip.bounds, padding), rounded: clip.rounded.clone() }
+        if !is_square(radii) { c.rounded.push((padding, shrunk(radii, std.f32.max(e.left, e.top) * scene.scale))) }
+        inner = .Some(move c)
+    }
+    let t = scene.text_first[node]
+    while t != NONE {
+        if inner is .Some(c) { r.paint_text(tree, styles, boxes.texts[t], c, scene.scale) } else { r.paint_text(tree, styles, boxes.texts[t], clip, scene.scale) }
+        t = scene.text_next[t]
+    }
+    let child = scene.first[node]
+    while child != NONE {
+        let c = styles.of.view_of()[child]
+        if tree.nodes[child].kind == .Element && c.display != .None {
+            if c.position != .Static || c.opacity < 1.0 {
+                let own = if inner is .Some(i) { copy_of(i) } else { copy_of(clip) }
+                later.push(Deferred { node: child, clip: move own })
+            } else if inner is .Some(i) {
+                r.paint_flow(tree, styles, boxes, sources, scene, child, i, mut later, depth + 1)
+            } else {
+                r.paint_flow(tree, styles, boxes, sources, scene, child, clip, mut later, depth + 1)
+            }
+        }
+        child = scene.next[child]
+    }
+}
+
+/// Shadows, background and border.
+priv fn Renderer.paint_box(mut r: Renderer, style: view css.Style, clip: view raster.Clip, box: base.Rect, radii: raster.Radii, scale: f32) {
+    let i = style.shadows.len()
+    while i > 0 {
+        i -= 1
+        let s = style.shadows[i]
+        if !s.inset { r.canvas.shadow(clip, box, radii, s.x * scale, s.y * scale, s.blur * scale, s.spread * scale, s.color, false) }
+    }
+    if style.background.a > 0 {
+        let flat = raster.Paint.Solid(style.background)
+        r.canvas.fill(clip, box, radii, flat)
+    }
+    let g = style.gradients.len()
+    while g > 0 {
+        g -= 1
+        let gradient = paint_of(style.gradients.view_of()[g], box)
+        r.canvas.fill(clip, box, radii, gradient)
+    }
+    let k = style.shadows.len()
+    while k > 0 {
+        k -= 1
+        let s = style.shadows[k]
+        if s.inset { r.canvas.shadow(clip, box, radii, s.x * scale, s.y * scale, s.blur * scale, s.spread * scale, s.color, true) }
+    }
+    let e = style.border
+    if e.top > 0.0 || e.right > 0.0 || e.bottom > 0.0 || e.left > 0.0 {
+        let c = style.border_color
+        r.canvas.border(clip, box, radii, [device_width(e.top, scale), device_width(e.right, scale), device_width(e.bottom, scale), device_width(e.left, scale)], [c.top, c.right, c.bottom, c.left])
+    }
+}
+
+/// Border widths are whole device pixels, at least one.
+priv fn device_width(w: f32, scale: f32) -> f32 { if w <= 0.0 { 0.0 } else { std.f32.max((w * scale).floor(), 1.0) } }
+
+priv fn Renderer.paint_image(mut r: Renderer, index: u64, style: view css.Style, clip: view raster.Clip, b: layout.Box, radii: raster.Radii, scale: f32) {
+    let natural = r.sources[index].natural
+    if natural.w <= 0.0 || natural.h <= 0.0 { return }
+    let e = style.border
+    let p = style.padding
+    let left = e.left + p.left.of(b.w, 0.0)
+    let top = e.top + p.top.of(b.w, 0.0)
+    let box = snapped(b.x + left, b.y + top, b.w - left - e.right - p.right.of(b.w, 0.0), b.h - top - e.bottom - p.bottom.of(b.w, 0.0), scale)
+    if !(box.w >= 1.0 && box.h >= 1.0 && box.w <= 16384.0 && box.h <= 16384.0) { return }
+    let contain = std.f32.min(box.w / natural.w, box.h / natural.h)
+    let zoom = match style.fit {
+        .Fill | .Cover => 0.0f32,
+        .Contain => contain,
+        .None => scale,
+        .ScaleDown => std.f32.min(contain, scale),
+    }
+    let w = if zoom > 0.0 { std.f32.max((natural.w * zoom).round(), 1.0) } else { box.w }
+    let h = if zoom > 0.0 { std.f32.max((natural.h * zoom).round(), 1.0) } else { box.h }
+    if !(w <= 16384.0 && h <= 16384.0) { return }
+    let x = box.x + ((box.w - w) * 0.5).round()
+    let y = box.y + ((box.h - h) * 0.5).round()
+    let visible = intersect(intersect(clip.bounds, box), base.Rect { x, y, w, h })
+    if visible.w <= 0.0 || visible.h <= 0.0 { return }
+
+    let crop = style.fit == .Cover
+    let found: Option<u64> = .None
+    for i in 0..r.sources[index].drawn.len() {
+        let d = r.sources[index].drawn.view_of()[i]
+        if d.crop == crop && d.picture.w == w.to_u32() && d.picture.h == h.to_u32() {
+            found = .Some(i)
+            break
+        }
+    }
+    let c = raster.Clip { bounds: intersect(clip.bounds, box), rounded: clip.rounded.clone() }
+    if !is_square(radii) { c.rounded.push((box, shrunk(radii, std.f32.max(left, top) * scale))) }
+    if found is .None {
+        // One source may be drawn at arbitrarily many sizes over the lifetime of a Worker.
+        let charge = w.to_u64() * h.to_u64() * 4 + 64
+        let budget: u64 = 16 * 1024 * 1024
+        if charge <= budget && r.drawn_bytes + charge > budget {
+            for source in mut r.sources { source.drawn.clear() }
+            r.drawn_bytes = 0
+        }
+        let decoded = try picture.decode_to(r.sources[index].data.view_of(), w.to_u32(), h.to_u32(), crop, mut r.weights)
+        let .Ok(p) = move decoded else { return }
+        if charge > budget {
+            r.canvas.image(c, x.to_i32(), y.to_i32(), p.w, p.h, p.pixels.view_of(), p.opaque)
+            return
+        }
+        r.drawn_bytes += charge
+        r.sources[index].drawn.push(Drawn { crop, picture: move p })
+        found = .Some(r.sources[index].drawn.len() - 1)
+    }
+    if found is .Some(i) {
+        let d = r.sources[index].drawn.view_of()[i]
+        r.canvas.image(c, x.to_i32(), y.to_i32(), d.picture.w, d.picture.h, d.picture.pixels.view_of(), d.picture.opaque)
+    }
+}
+
+priv fn Renderer.paint_text(mut r: Renderer, tree: css.Tree, styles: css.Styles, t: view layout.TextBox, clip: view raster.Clip, scale: f32) {
+    if clip.bounds.w <= 0.0 || clip.bounds.h <= 0.0 { return }
+    for run in t.lines.runs {
+        let style = styles.of.view_of()[run.node]
+        let x = (t.x + run.x) * scale
+        let y = ((t.y + run.baseline) * scale).round()
+        if !(x.abs() < 100000.0 && y.abs() < 100000.0) { continue }
+        r.paint_decoration(tree, styles, t, run, x, y, clip, scale)
+        for g in run.glyphs {
+            let at = x + g.x * scale
+            if !(at.abs() < 100000.0) { continue }
+            let whole = at.floor()
+            // Rounding to the nearest quarter may reach the next pixel.
+            let step = ((at - whole) * STEPS).round().to_u32()
+            if step >= 4 {
+                step = 0
+                whole += 1.0
+            }
+            let m = r.glyphs.mask_of(r.fonts, run.face, g.glyph, run.size * scale, run.weight, step)
+            r.canvas.mask(clip, r.glyphs.masks.view_of()[m], whole.to_i32(), (y + (g.y * scale).round()).to_i32(), style.color)
+        }
+    }
+}
+
+/// Underlines and strikes come from any element between the text and its block.
+priv fn Renderer.paint_decoration(mut r: Renderer, tree: css.Tree, styles: css.Styles, t: view layout.TextBox, run: view text.Run, x: f32, y: f32, clip: view raster.Clip, scale: f32) {
+    let node = run.node
+    while node != NONE {
+        let style = styles.of.view_of()[node]
+        if style.decoration != .None && r.fonts.faces.get_view(run.face.to_u64()) is .Some(face) {
+            let m = face.font.metrics(face.font.coords(run.weight))
+            let em = run.size * scale / std.f32.max(m.units_per_em, 1.0)
+            let thick = std.f32.max((m.underline_thickness * em).round(), 1.0)
+            let top = if style.decoration == .Underline { y - (m.underline_position * em).round() } else { y - (m.ascent * em * 0.32).round() }
+            let flat = raster.Paint.Solid(style.color)
+            r.canvas.fill(clip, base.Rect { x, y: top, w: run.width * scale, h: thick }, raster.SQUARE, flat)
+        }
+        // A block passes its lines on to the blocks in its flow.
+        if style.position == .Absolute { break }
+        node = tree.nodes[node].parent
+    }
+}

@@ -1,0 +1,104 @@
+/// `@media` conditions.
+namespace css
+
+/// Bounds on the viewport, inclusive.
+@derive(Copy)
+pub struct Query { min_w: f32, max_w: f32, min_h: f32, max_h: f32, screen: bool, negated: bool }
+
+/// Holds if any of its queries does and the `@media` block around it holds too.
+@derive(Copy)
+pub struct Media { queries: Span, parent: u32 }
+
+priv const NO_MEDIA: u32 = std.u32.MAX
+
+/// Whether the query is true for a viewport.
+pub fn Query.holds(q: Query, size: base.Size) -> bool {
+    let inside = q.screen && size.w >= q.min_w && size.w <= q.max_w && size.h >= q.min_h && size.h <= q.max_h
+    inside != q.negated
+}
+
+/// Reads one query up to a comma or the end. Fails for anything but the viewport's size.
+pub fn Parser.media_query(mut p: Parser) -> Query fails { Bad } {
+    let q = Query { min_w: 0.0, max_w: std.f32.INFINITY, min_h: 0.0, max_h: std.f32.INFINITY, screen: true, negated: false }
+    if p.word("not") { q.negated = true } else { let _ = p.word("only") }
+    let more = true
+    if p.is_next(.Ident) {
+        if p.word("print") {
+            q.screen = false
+        } else if !p.word("all") && !p.word("screen") {
+            fail Bad {}
+        }
+        more = p.word("and")
+    }
+    while more {
+        if !p.is_next(.OpenParen) { fail Bad {} }
+        let inner = p.enter()?
+        inner.media_feature(mut q)?
+        let findings = inner.finish()?
+        p.leave(findings)
+        more = p.word("and")
+    }
+    q
+}
+
+@derive(Copy, Eq)
+priv enum Compare { Less, AtMost, Equal, AtLeast, More }
+
+priv fn Parser.comparison(mut p: Parser) -> Compare fails { Bad } {
+    if p.take_delim('=') { return .Equal }
+    if p.take_delim('<') { return if p.take_delim('=') { .AtMost } else { .Less } }
+    if p.take_delim('>') { return if p.take_delim('=') { .AtLeast } else { .More } }
+    fail Bad {}
+}
+
+/// Narrows one axis to where `size` compares to `v` like that.
+priv fn narrow(mut q: Query, wide: bool, compare: Compare, v: f32) {
+    let low = if compare is .Equal | .AtLeast { v } else if compare == Compare.More { f32_step(v, true) } else { 0.0 }
+    let high = if compare is .Equal | .AtMost { v } else if compare == Compare.Less { f32_step(v, false) } else { std.f32.INFINITY }
+    if wide {
+        q.min_w = std.f32.max(q.min_w, low)
+        q.max_w = std.f32.min(q.max_w, high)
+    } else {
+        q.min_h = std.f32.max(q.min_h, low)
+        q.max_h = std.f32.min(q.max_h, high)
+    }
+}
+
+priv fn Parser.media_length(mut p: Parser) -> f32 fails { Bad } { p.length(Range { percent: false, negative: true })?.px }
+
+/// The contents of the parentheses: `min-width: 600px`, `width >= 600px` or `400px < width < 600px`.
+priv fn Parser.media_feature(mut p: Parser, mut q: Query) fails { Bad } {
+    if !p.is_next(.Ident) {
+        let left = p.media_length()?
+        let first = p.comparison()?
+        let wide = p.word("width")
+        if !wide && !p.word("height") { fail Bad {} }
+        narrow(mut q, wide, match first { .Less => .More, .AtMost => .AtLeast, .Equal => .Equal, .AtLeast => .AtMost, .More => .Less }, left)
+        if !p.done() {
+            let second = p.comparison()?
+            // Both have to point the same way.
+            if (first is .Less | .AtMost) != (second is .Less | .AtMost) || first == Compare.Equal || second == Compare.Equal { fail Bad {} }
+            narrow(mut q, wide, second, p.media_length()?)
+        }
+        return
+    }
+    let wide = p.word("width")
+    if wide || p.word("height") {
+        let compare: Compare = if p.take(.Colon) { .Equal } else { p.comparison()? }
+        narrow(mut q, wide, compare, p.media_length()?)
+        return
+    }
+    let min_wide = p.word("min-width")
+    let at_least = min_wide || p.word("min-height")
+    let max_wide = !at_least && p.word("max-width")
+    if !at_least && !max_wide && !p.word("max-height") { fail Bad {} }
+    if !p.take(.Colon) { fail Bad {} }
+    narrow(mut q, min_wide || max_wide, if at_least { .AtLeast } else { .AtMost }, p.media_length()?)
+}
+
+/// The nearest `f32` above or below.
+priv fn f32_step(v: f32, up: bool) -> f32 {
+    if v == 0.0 { return if up { std.f32.MIN_POSITIVE } else { -std.f32.MIN_POSITIVE } }
+    let bits = v.to_bits()
+    std.f32.from_bits(if (v > 0.0) == up { bits + 1 } else { bits - 1 })
+}

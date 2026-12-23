@@ -1,0 +1,170 @@
+/// Outlines to coverage masks, by adding up the signed area to the right of every edge.
+namespace raster
+
+/// Larger masks than this, in pixels a side, stay empty.
+priv const MAX_MASK: f32 = 4096.0
+/// `4 * tolerance` and `4/3 * tolerance`, inverted, for curves that are off by 0.02 pixels at most.
+priv const QUAD_STEPS: f32 = 12.5
+priv const CUBIC_STEPS: f32 = 37.5
+priv const MAX_STEPS: f32 = 512.0
+
+@derive(Copy)
+priv struct Pt { x: f32, y: f32 }
+
+/// Closed polygons as separate edges, four numbers each, and the box around them.
+priv struct Edges { list: Vec<f32>, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn edge(mut s: Edges, a: Pt, b: Pt) {
+    if a.x == b.x && a.y == b.y { return }
+    s.list.push(a.x)
+    s.list.push(a.y)
+    s.list.push(b.x)
+    s.list.push(b.y)
+    // Contours are closed, so every point is the end of an edge once.
+    s.x0 = std.f32.min(s.x0, b.x)
+    s.y0 = std.f32.min(s.y0, b.y)
+    s.x1 = std.f32.max(s.x1, b.x)
+    s.y1 = std.f32.max(s.y1, b.y)
+}
+
+/// How far the middle of `a` and `c` is from `b`, twice.
+priv fn bend(a: Pt, b: Pt, c: Pt) -> f32 {
+    let x = a.x - 2.0 * b.x + c.x
+    let y = a.y - 2.0 * b.y + c.y
+    (x * x + y * y).sqrt()
+}
+
+/// The number of equal steps for a curve. The deviation falls with the square of it.
+priv fn curve_steps(v: f32) -> u64 { std.f32.max(std.f32.min(v.sqrt().ceil(), MAX_STEPS), 1.0).to_u64() }
+
+priv fn flatten(path: base.Path, sx: f32, sy: f32, dx: f32, dy: f32) -> Edges {
+    let s = Edges { list: [], x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: std.f32.NEG_INFINITY, y1: std.f32.NEG_INFINITY }
+    let start = Pt { x: dx, y: dy }
+    let at = start
+    let points = path.points.view_of()
+    let next: u64 = 0
+    for i in 0..path.verbs.len() {
+        let p = [at, at, at]
+        let takes: u64 = match path.verbs[i] {
+            .Move | .Line => 1,
+            .Quad => 2,
+            .Cubic => 3,
+            .Close => 0,
+        }
+        if next + takes * 2 > points.len() { break }
+        for k in 0..takes { p[k] = Pt { x: points[next + k * 2] * sx + dx, y: points[next + k * 2 + 1] * sy + dy } }
+        next += takes * 2
+        match path.verbs[i] {
+            .Move => {
+                edge(mut s, at, start)
+                start = p[0]
+                at = start
+            },
+            .Close => {
+                edge(mut s, at, start)
+                at = start
+            },
+            .Line => {
+                edge(mut s, at, p[0])
+                at = p[0]
+            },
+            .Quad => {
+                let n = curve_steps(bend(at, p[0], p[1]) * QUAD_STEPS)
+                let from = at
+                for j in 1..=n {
+                    let t = j.to_f32() / n.to_f32()
+                    let u = 1.0 - t
+                    let to = if j == n { p[1] } else {
+                        Pt { x: u * u * from.x + 2.0 * u * t * p[0].x + t * t * p[1].x, y: u * u * from.y + 2.0 * u * t * p[0].y + t * t * p[1].y }
+                    }
+                    edge(mut s, at, to)
+                    at = to
+                }
+            },
+            .Cubic => {
+                let n = curve_steps(std.f32.max(bend(at, p[0], p[1]), bend(p[0], p[1], p[2])) * CUBIC_STEPS)
+                let from = at
+                for j in 1..=n {
+                    let t = j.to_f32() / n.to_f32()
+                    let u = 1.0 - t
+                    let a = u * u * u
+                    let b = 3.0 * u * u * t
+                    let c = 3.0 * u * t * t
+                    let d = t * t * t
+                    let to = if j == n { p[2] } else {
+                        Pt { x: a * from.x + b * p[0].x + c * p[1].x + d * p[2].x, y: a * from.y + b * p[0].y + c * p[1].y + d * p[2].y }
+                    }
+                    edge(mut s, at, to)
+                    at = to
+                }
+            },
+        }
+    }
+    edge(mut s, at, start)
+    s
+}
+
+/// Adds the edge from `a` to `b`, in pixels of a buffer with `stride` numbers a row.
+@overflow(wrap)
+priv fn add_edge(mut acc: [f32], stride: u64, a: Pt, b: Pt) {
+    let down = b.y > a.y
+    let top = if down { a } else { b }
+    let end = if down { b } else { a }
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let height = end.y - top.y
+    // Too flat to add anything, and too flat to divide by.
+    if !(height > 0.000001) { return }
+    let slope = (end.x - top.x) / height
+    let lo = std.f32.min(top.x, end.x)
+    let hi = std.f32.max(top.x, end.x)
+    let x = top.x
+    let first = top.y.floor().to_u32().to_u64()
+    for row in first..end.y.ceil().to_u32().to_u64() {
+        let y = row.to_f32()
+        let until = std.f32.min(y + 1.0, end.y)
+        // Rounding must not carry it past the end, where the buffer may end too.
+        let to = std.f32.max(std.f32.min(top.x + (until - top.y) * slope, hi), lo)
+        add_piece(mut acc[row * stride..(row + 1) * stride], std.f32.min(x, to), std.f32.max(x, to), (until - std.f32.max(y, top.y)) * sign)
+        x = to
+    }
+}
+
+/// Rasterizes an outline (nonzero winding) scaled by `sx` and `sy`, then moved by (dx, dy).
+/// `sy` is negative for font outlines, whose y grows upwards. Contours that overlap in the same
+/// direction don't cancel out. A mask over 4096 pixels a side, or with a point that isn't finite,
+/// is empty.
+pub fn Mask.of(path: base.Path, sx: f32, sy: f32, dx: f32, dy: f32) -> Mask {
+    let none = Mask { left: 0, top: 0, w: 0, h: 0, coverage: [] }
+    if path.points.is_empty() { return none }
+    let s = flatten(path, sx, sy, dx, dy)
+    for i in 0..s.list.len() { if !(s.list[i].abs() <= LIMIT) { return none } }
+    let left = s.x0.floor()
+    let top = s.y0.floor()
+    let width = s.x1.ceil() - left
+    let height = s.y1.ceil() - top
+    if !(width >= 1.0 && height >= 1.0 && width <= MAX_MASK && height <= MAX_MASK) { return none }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w + 2
+    let sums: Vec<f32> = Vec.filled(stride * h, 0.0f32)
+    let acc = sums.view_of_mut()
+    for i in 0..s.list.len() / 4 {
+        let a = Pt { x: s.list[i * 4] - left, y: s.list[i * 4 + 1] - top }
+        let b = Pt { x: s.list[i * 4 + 2] - left, y: s.list[i * 4 + 3] - top }
+        add_edge(mut acc, stride, a, b)
+    }
+    let coverage: Vec<u8> = Vec.filled(w * h, 0u8)
+    let out = coverage.view_of_mut()
+    for y in 0..h { wind(sums.view_of()[y * stride..y * stride + w], mut out[y * w..(y + 1) * w]) }
+    Mask { left: left.to_i32(), top: top.to_i32(), w: w.to_u32(), h: h.to_u32(), coverage }
+}
+
+/// Running sums as coverage: any winding other than zero is inside.
+@overflow(wrap)
+priv fn wind(sums: [f32], mut out: [u8]) {
+    let sum: f32 = 0.0
+    for i in 0..out.len() {
+        sum += sums[i]
+        out[i] = shade(sum.abs())
+    }
+}

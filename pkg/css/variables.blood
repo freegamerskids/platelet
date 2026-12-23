@@ -1,0 +1,216 @@
+/// Custom properties and `var()`.
+namespace css
+
+/// A custom property of an element. Elements inherit by sharing the list from `next` on.
+@derive(Copy)
+priv struct Variable { name: u64, next: u32,
+    /// The value in [[Variables.tokens]], with every `var()` replaced.
+    span: Span,
+    /// Unset for a value that is invalid, which hides an inherited one.
+    valid: bool }
+
+/// The custom properties of all elements.
+pub struct Variables { list: Vec<Variable>, tokens: Tokens }
+
+/// The end of a list of variables.
+priv const NO_VARIABLES: u32 = std.u32.MAX
+
+/// Limits on expansion, which can grow exponentially: for one value, and for all variables of a
+/// tree. A value beyond them is invalid.
+priv const MAX_EXPANDED: u64 = 1 << 14
+priv const MAX_EXPANDED_BYTES: u64 = 1 << 20
+priv const MAX_STORED: u64 = 1 << 20
+priv const MAX_STORED_BYTES: u64 = 1 << 24
+
+/// No custom properties.
+pub fn Variables.new() -> Variables { Variables { list: [], tokens: Tokens.new() } }
+
+/// The value of a custom property in the list from `head` on.
+pub fn Variables.find(v: Variables, head: u32, name: u64) -> Option<Span> {
+    let at = head
+    while at != NO_VARIABLES {
+        let variable = v.list[at]
+        if variable.name == name { return if variable.valid { .Some(variable.span) } else { .None } }
+        at = variable.next
+    }
+    .None
+}
+
+/// Copies tokens to the end of `out`. [[Tokens.pair]] has to follow.
+priv fn copy_tokens(from: Tokens, span: Span, mut out: Tokens) {
+    for i in span.from..span.to {
+        let token = from.list[i]
+        let start = out.bytes.len().to_u32()
+        if token.kind is .Ident | .Function | .Hash | .Text | .Url | .At | .Dimension { out.bytes.push_bytes(token.text(from.bytes)) }
+        token.start = start
+        token.end = out.bytes.len().to_u32()
+        token.at = start
+        out.list.push(token)
+    }
+}
+
+/// Appends `span` to `out` with each `var()` replaced. Returns false if one has neither a value nor
+/// a fallback. [[Tokens.pair]] has to follow.
+priv fn expand(source: Tokens, span: Span, variables: Variables, head: u32, mut out: Tokens, depth: u32) -> bool {
+    let from = span.from
+    let i = span.from
+    while i < span.to {
+        let token = source.list[i]
+        if !is_var(token, source.bytes) {
+            i += 1
+            continue
+        }
+        copy_tokens(source, Span { from, to: i }, mut out)
+        let inner = trim(source, i.to_u64() + 1, token.mate.to_u64())
+        i = token.mate + 1
+        from = i
+        if inner.from == inner.to || depth == MAX_DEPTH { return false }
+        let name = source.list[inner.from].text(source.bytes)
+        if source.list[inner.from].kind != TokenKind.Ident || name.len() < 3 || name[0] != '-' || name[1] != '-' { return false }
+        let rest = trim(source, inner.from.to_u64() + 1, inner.to.to_u64())
+        let has_fallback = rest.from < rest.to
+        if has_fallback && source.list[rest.from].kind != TokenKind.Comma { return false }
+        if variables.find(head, name_hash(name[2..], false)) is .Some(value) {
+            copy_tokens(variables.tokens, value, mut out)
+        } else if !has_fallback || !expand(source, trim(source, rest.from.to_u64() + 1, rest.to.to_u64()), variables, head, mut out, depth + 1) {
+            return false
+        }
+        if out.list.len() > MAX_EXPANDED || out.bytes.len() > MAX_EXPANDED_BYTES { return false }
+    }
+    copy_tokens(source, Span { from, to: span.to }, mut out)
+    out.list.len() <= MAX_EXPANDED && out.bytes.len() <= MAX_EXPANDED_BYTES
+}
+
+/// A custom property declared on the element at hand; `rank` is its place in the cascade.
+@derive(Copy)
+priv struct Own { name: u64, rank: u32, inline: bool, span: Span, has_var: bool }
+
+priv fn by_name(a: Own, b: Own) -> Ordering { if a.name == b.name { a.rank.cmp(b.rank) } else { a.name.cmp(b.name) } }
+
+/// Adds the element's own custom properties to those it inherits, and returns the new list.
+/// `scratch` is overwritten.
+pub fn Variables.declare(mut v: Variables, mut own: Vec<Own>, sheet: Tokens, inline: Tokens, inherited: u32, mut scratch: Tokens) -> u32 {
+    if own.len() == 0 { return inherited }
+    own.sort_by { (a: Own, b: Own) -> Ordering => by_name(a, b) }
+    // The last declaration of each name wins.
+    let kept: u64 = 0
+    for i in 0..own.len() {
+        if i + 1 < own.len() && own[i + 1].name == own[i].name { continue }
+        let winner = own[i]
+        own[kept] = winner
+        kept += 1
+    }
+    own.truncate(kept)
+    let head = inherited
+    for step in dependency_order(own, sheet, inline) {
+        if v.list.len() >= MAX_STORED { break }
+        let item = own[step.index]
+        let hidden = step.cyclic
+        let tokens = if item.inline { inline } else { sheet }
+        if item.span.to - item.span.from == 1 && tokens.list[item.span.from].kind == TokenKind.Ident {
+            let word = tokens.list[item.span.from].text(tokens.bytes)
+            if is_word(word, "inherit") || is_word(word, "unset") { continue }
+            if is_word(word, "initial") { hidden = true }
+        }
+        let start = v.tokens.list.len()
+        scratch.clear()
+        let valid = !hidden && start < MAX_STORED && v.tokens.bytes.len() < MAX_STORED_BYTES &&
+            (!item.has_var || expand(tokens, item.span, v, head, mut scratch, 0))
+        if valid {
+            if item.has_var {
+                copy_tokens(scratch, Span { from: 0, to: scratch.list.len().to_u32() }, mut v.tokens)
+            } else {
+                copy_tokens(tokens, item.span, mut v.tokens)
+            }
+            v.tokens.pair(start, 0)
+        }
+        v.list.push(Variable { name: item.name, next: head, span: Span { from: start.to_u32(), to: v.tokens.list.len().to_u32() }, valid })
+        head = v.list.len().to_u32() - 1
+    }
+    head
+}
+
+@derive(Copy)
+priv struct Step { index: u64, cyclic: bool }
+
+priv fn find_own(own: Vec<Own>, name: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = own.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if own[mid].name == name { return .Some(mid) }
+        if own[mid].name < name { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Tarjan's algorithm: every property comes after those its value refers to, and is cyclic if it
+/// refers to itself in the end. Keeps its own stack, since a chain can be as long as the sheet.
+priv fn dependency_order(own: Vec<Own>, sheet: Tokens, inline: Tokens) -> Vec<Step> {
+    let n = own.len()
+    let out: Vec<Step> = Vec.with_capacity(n)
+    let any = false
+    for item in own { any = any || item.has_var }
+    if !any {
+        for i in 0..n { out.push(Step { index: i, cyclic: false }) }
+        return out
+    }
+    // 0 for not visited yet, n + 1 for finished.
+    let order: Vec<u64> = Vec.filled(n, 0u64)
+    let low: Vec<u64> = Vec.filled(n, 0u64)
+    let looped: Vec<bool> = Vec.filled(n, false)
+    // Where to go on reading each property's value.
+    let at: Vec<u32> = [item.span.from for item in own]
+    let path: Vec<u64> = []
+    let open: Vec<u64> = []
+    let count: u64 = 0
+    for root in 0..n {
+        if order[root] != 0 { continue }
+        path.push(root)
+        while path.len() > 0 {
+            let v = path[path.len() - 1]
+            if order[v] == 0 {
+                count += 1
+                order[v] = count
+                low[v] = count
+                open.push(v)
+            }
+            let next: Option<u64> = .None
+            let tokens = if own[v].inline { inline } else { sheet }
+            while at[v] < own[v].span.to && next is .None {
+                let i = at[v]
+                at[v] = i + 1
+                if !own[v].has_var || !is_var(tokens.list[i], tokens.bytes) { continue }
+                let inner = trim(tokens, i.to_u64() + 1, tokens.list[i].mate.to_u64())
+                if inner.from == inner.to { continue }
+                let name = tokens.list[inner.from].text(tokens.bytes)
+                if name.len() > 2 { next = find_own(own, name_hash(name[2..], false)) }
+            }
+            if next is .Some(w) {
+                if order[w] == 0 {
+                    path.push(w)
+                } else if order[w] <= n {
+                    low[v] = std.num.min<u64>(low[v], order[w])
+                    if w == v { looped[v] = true }
+                }
+                continue
+            }
+            path.truncate(path.len() - 1)
+            if path.len() > 0 {
+                let parent = path[path.len() - 1]
+                low[parent] = std.num.min<u64>(low[parent], low[v])
+            }
+            if low[v] == order[v] {
+                let cyclic = looped[v] || open[open.len() - 1] != v
+                loop {
+                    let member = open[open.len() - 1]
+                    open.truncate(open.len() - 1)
+                    order[member] = n + 1
+                    out.push(Step { index: member, cyclic })
+                    if member == v { break }
+                }
+            }
+        }
+    }
+    out
+}

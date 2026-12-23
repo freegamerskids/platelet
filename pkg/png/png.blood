@@ -1,0 +1,151 @@
+/// PNG encoding for generated images: flat areas, text edges and a few photos.
+namespace png
+
+/// Keeps the sides and the one IDAT chunk under PNG's limit of 2^31 - 1.
+priv const MAX_BYTES: u64 = 0x7000_0000
+
+/// Appends a PNG of `pixels` (premultiplied RGBA8, `w` x `h`) to `out`. `opaque` promises that
+/// every alpha is 255. The file has a palette if there are at most 256 colors, else it is RGB if
+/// `opaque` and RGBA if not. Appends nothing if a side is 0, if `pixels` is too short, or if the
+/// image has more than [[MAX_BYTES]].
+pub fn encode(pixels: [u8], w: u32, h: u32, opaque: bool, mut out: Vec<u8>) {
+    if w == 0 || h == 0 { return }
+    let stride = w.to_u64() * 4
+    if h.to_u64() > std.num.min<u64>(pixels.len(), MAX_BYTES) / stride { return }
+    let image = pixels[0..stride * h.to_u64()]
+    let samples: u64 = if opaque { 3 } else { 4 }
+    // The palette and its transparency cost as many bytes per color as a pixel, and two chunks.
+    if Palette.of(image, stride) is .Some(palette) && palette.colors.len() * samples + 24 < image.len() / 4 * (samples - 1) {
+        encode_indexed(image, w, h, opaque, move palette, mut out)
+    } else {
+        encode_direct(image, w, h, samples, mut out)
+    }
+}
+
+priv fn encode_indexed(image: [u8], w: u32, h: u32, opaque: bool, move palette: Palette, mut out: Vec<u8>) {
+    let p = move palette
+    push_header(mut out, w, h, 3)
+    let colors: Vec<u8> = []
+    let alphas: Vec<u8> = []
+    for color in p.colors {
+        let px = straight(color)
+        colors.push_u24_le(px & 0xff_ffff)
+        alphas.push((px >> 24).to_u8())
+    }
+    push_chunk(mut out, b"PLTE", colors)
+    if !opaque { push_chunk(mut out, b"tRNS", alphas) }
+
+    let stride = w.to_u64() * 4
+    let start = begin_chunk(mut out, b"IDAT")
+    let z = Deflate.start(w.to_u64() + 1, 1, mut out)
+    for y in 0..h.to_u64() {
+        let at = z.reserve(mut out)
+        let from = y * stride
+        if y > 0 && equal_rows(image[from..from + stride], image[from - stride..from]) {
+            z.window.copy_within(at, at - z.row, z.row)
+        } else {
+            let win = z.window.view_of_mut()
+            win[at] = 0
+            p.map(image[from..from + stride], mut win, at + 1)
+        }
+        z.commit(true)
+    }
+    z.finish(mut out)
+    end_chunk(mut out, start)
+    push_chunk(mut out, b"IEND", b"")
+}
+
+/// `samples` is 3 for RGB, 4 for RGBA.
+priv fn encode_direct(image: [u8], w: u32, h: u32, samples: u64, mut out: Vec<u8>) {
+    push_header(mut out, w, h, if samples == 3 { 2 } else { 6 })
+    let start = begin_chunk(mut out, b"IDAT")
+    let stride = w.to_u64() * 4
+    let n = w.to_u64() * samples
+    let z = Deflate.start(n + 1, samples, mut out)
+    let colors = Colors.new()
+    let row: Vec<u8> = Vec.filled(n + 2 * ROW_PAD, 0u8)
+    let above: Vec<u8> = Vec.filled(n + 2 * ROW_PAD, 0u8)
+    let unfiltered = false
+    for y in 0..h.to_u64() {
+        let from = y * stride
+        let line = image[from..from + stride]
+        let at = z.reserve(mut out)
+        if y > 0 && equal_rows(line, image[from - stride..from]) {
+            // After an unfiltered row a repeat of it matches better than zeros.
+            if unfiltered {
+                z.window.copy_from_slice(at + 1, above, ROW_PAD, n)
+                z.window[at] = 0
+                z.commit(true)
+            } else {
+                z.commit_zeros(Filter.Up.byte())
+            }
+            continue
+        }
+        let samples_out = row.view_of_mut()
+        if samples == 3 { pack_rgb(line, mut samples_out, ROW_PAD) } else { unpremultiply(line, mut samples_out, ROW_PAD) }
+        // Rows tend to be like the one before, so in a photo a quicker look comes first.
+        let up = if y == 0 { 4 } else { stride }
+        unfiltered = (unfiltered || colors.repeat(image, from, from + stride, up, 64)) && colors.repeat(image, from, from + stride, up, 32)
+        let filter = if unfiltered { Filter.None } else { choose_filter(row, above, n, samples) }
+        let win = z.window.view_of_mut()
+        win[at] = filter.byte()
+        apply_filter(filter, row, above, n, samples, mut win, at + 1)
+        z.commit(unfiltered)
+        std.mem.swap(mut row, mut above)
+    }
+    z.finish(mut out)
+    end_chunk(mut out, start)
+    push_chunk(mut out, b"IEND", b"")
+}
+
+@overflow(wrap)
+priv fn equal_rows(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 64 <= a.len() {
+        let same = (std.simd.u8x16.load(a, i) ^ std.simd.u8x16.load(b, i))
+            | (std.simd.u8x16.load(a, i + 16) ^ std.simd.u8x16.load(b, i + 16))
+            | (std.simd.u8x16.load(a, i + 32) ^ std.simd.u8x16.load(b, i + 32))
+            | (std.simd.u8x16.load(a, i + 48) ^ std.simd.u8x16.load(b, i + 48))
+        if std.simd.boolx16.bitmask(same == std.simd.u8x16.splat(0)) != 0xffff { return false }
+        i += 64
+    }
+    while i < a.len() {
+        if std.bytes.load_u32_le(a, i) != std.bytes.load_u32_le(b, i) { return false }
+        i += 4
+    }
+    true
+}
+
+/// The signature and IHDR, for 8 bits per sample.
+priv fn push_header(mut out: Vec<u8>, w: u32, h: u32, color_type: u8) {
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let start = begin_chunk(mut out, b"IHDR")
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push(8)
+    out.push(color_type)
+    out.push_bytes(b"\x00\x00\x00")
+    end_chunk(mut out, start)
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    let start = begin_chunk(mut out, name)
+    out.push_bytes(data)
+    end_chunk(mut out, start)
+}
+
+/// Returns where the chunk's name starts, for [[end_chunk]].
+priv fn begin_chunk(mut out: Vec<u8>, name: [u8]) -> u64 {
+    out.push_u32_be(0)
+    let start = out.len()
+    out.push_bytes(name)
+    start
+}
+
+/// Fills in the length and appends the checksum.
+@overflow(wrap)
+priv fn end_chunk(mut out: Vec<u8>, start: u64) {
+    out.put_u32_be(start - 4, (out.len() - start - 4).to_u32())
+    let crc = std.hash.crc32(out.view_of()[start..out.len()])
+    out.push_u32_be(crc)
+}

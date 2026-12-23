@@ -1,0 +1,143 @@
+/// JPEG: shrink-on-load through the scaled IDCT, then EXIF orientation.
+namespace picture
+
+@derive(Copy)
+priv struct JpegInfo { size: Size, sequential: bool, orientation: u8 }
+
+/// Dimensions, coding process and orientation from the segments before the frame header.
+priv fn jpeg_info(data: [u8]) -> JpegInfo fails { Fault } {
+    let orientation: u8 = 1
+    let at: u64 = 2
+    while true {
+        while at < data.len() && data[at] != 0xff { at += 1 }
+        while at < data.len() && data[at] == 0xff { at += 1 }
+        if at + 3 > data.len() { fail Fault.DecodeFailed }
+        let marker = data[at]
+        at += 1
+        if marker == 0 || marker == 1 || (marker >= 0xd0 && marker <= 0xd8) { continue }
+        if marker == 0xd9 || marker == 0xda { fail Fault.DecodeFailed }
+        let len = std.bytes.load_u16_be(data, at).to_u64()
+        if len < 2 || len > data.len() - at { fail Fault.DecodeFailed }
+        let body = data[at + 2..at + len]
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            if body.len() < 6 { fail Fault.DecodeFailed }
+            let size = Size { w: std.bytes.load_u16_be(body, 3).to_u32(), h: std.bytes.load_u16_be(body, 1).to_u32() }
+            if size.w == 0 || size.h == 0 { fail Fault.DecodeFailed }
+            return JpegInfo { size, sequential: marker == 0xc0 || marker == 0xc1, orientation }
+        }
+        if marker == 0xe1 && body.len() >= 6 && body[0..6].eq(b"Exif\x00\x00") {
+            orientation = exif_orientation(body[6..]) ?? 1
+        }
+        at += len
+    }
+    fail Fault.DecodeFailed
+}
+
+/// EXIF orientation (tag 0x0112) from a TIFF-headed EXIF block.
+pub fn exif_orientation(exif: [u8]) -> Option<u8> {
+    if exif.len() < 8 { return .None }
+    let big = exif[0..4].eq(b"MM\x00\x2a")
+    if !big && !exif[0..4].eq(b"II\x2a\x00") { return .None }
+    let ifd = (if big { std.bytes.load_u32_be(exif, 4) } else { std.bytes.load_u32_le(exif, 4) }).to_u64()
+    let entries = tiff_u16(exif, ifd, big)?.to_u64()
+    for i in 0..entries {
+        let entry = ifd + 2 + i * 12
+        if tiff_u16(exif, entry, big)? == 0x0112 {
+            let v = tiff_u16(exif, entry + 8, big)?
+            if v >= 1 && v <= 8 { return .Some(v.to_u8()) }
+        }
+    }
+    .None
+}
+
+priv fn tiff_u16(d: [u8], at: u64, big: bool) -> Option<u16> {
+    if at + 2 > d.len() { return .None }
+    .Some(if big { std.bytes.load_u16_be(d, at) } else { std.bytes.load_u16_le(d, at) })
+}
+
+priv fn eighths(size: Size, scale: u32) -> Size { Size { w: (size.w * scale + 7) / 8, h: (size.h * scale + 7) / 8 } }
+
+/// Eighths to decode at: the smallest scale that reaches either wanted side, or the largest that
+/// [[MAX_DECODE_PIXELS]] allows. Half of an image over that limit is still over 3 megapixels.
+///
+/// `costly` images take about twice the memory: turning needs a second copy, and progressive ones
+/// keep their coefficients. Large ones go one scale lower if that still covers the `output`.
+priv fn jpeg_scale(size: Size, want: Size, output: Size, costly: bool) -> u32 {
+    let scale: u32 = 1
+    while scale < 8 && eighths(size, scale).w < want.w && eighths(size, scale).h < want.h { scale *= 2 }
+    while scale > 1 && eighths(size, scale).pixels() > MAX_DECODE_PIXELS { scale /= 2 }
+    if costly && scale > 1 && eighths(size, scale).pixels() * 2 > MAX_DECODE_PIXELS {
+        let lower = eighths(size, scale / 2)
+        if lower.w >= output.w && lower.h >= output.h { scale /= 2 }
+    }
+    scale
+}
+
+pub fn decode_jpeg(data: [u8], limit: Size, crop: bool) -> Raster fails { Fault } {
+    let info = jpeg_info(data)?
+    let shown = if info.orientation >= 5 { info.size.flipped() } else { info.size }
+    // Progressive JPEGs keep every coefficient in memory whatever the output scale.
+    if !info.sequential && info.size.pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+    let output = output_size(shown, limit, crop)
+    let want = wanted_size(shown, output)
+    if info.orientation >= 5 {
+        output = output.flipped()
+        want = want.flipped()
+    }
+    let scale = jpeg_scale(info.size, want, output, info.orientation > 1 || !info.sequential)
+    // 1/8 is the smallest IDCT scale; huge sources can still decode too large.
+    if eighths(info.size, scale).pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+    if scale < 8 && info.sequential && baseline_frame(data) is .Some(frame) {
+        return orient(shrink_baseline(frame, data, scale)?, info.orientation)
+    }
+    let pixels: Vec<u8> = []
+    let caps = image.Caps { max_pixels: 1u64 << 32 }
+    let (w, h) = image.decode_jpeg_into(data, caps, image.JpegOptions { scale, conversion: .Scalar }, mut pixels) catch { e => fail fault_of(e) }
+    orient(Raster { size: Size { w, h }, pixels: move pixels, opaque: true }, info.orientation)
+}
+
+/// Applies an EXIF orientation so pixels display upright.
+@overflow(wrap)
+pub fn orient(move raster: Raster, orientation: u8) -> Raster {
+    if orientation <= 1 || orientation > 8 { return raster }
+    let w = raster.size.w.to_u64()
+    let h = raster.size.h.to_u64()
+    let size = if orientation >= 5 { raster.size.flipped() } else { raster.size }
+    let out_w = size.w.to_u64()
+    let out_h = size.h.to_u64()
+    // Source index of output (0, 0), and its step per output column and row.
+    let right = w - 1
+    let bottom = (h - 1) * w
+    let (origin, dx, dy) = match orientation {
+        2 => (right, 0 - 1u64, w),
+        3 => (bottom + right, 0 - 1u64, 0 - w),
+        4 => (bottom, 1u64, 0 - w),
+        5 => (0u64, w, 1u64),
+        6 => (bottom, 0 - w, 1u64),
+        7 => (bottom + right, 0 - w, 0 - 1u64),
+        _ => (right, w, 0 - 1u64),
+    }
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let src = raster.pixels.view_of()
+    let dst = pixels.view_of_mut()
+    // Square tiles keep a transpose from striding through the whole image per row.
+    let tile: u64 = 32
+    let ty: u64 = 0
+    while ty < out_h {
+        let y_end = std.num.min<u64>(ty + tile, out_h)
+        let tx: u64 = 0
+        while tx < out_w {
+            let x_end = std.num.min<u64>(tx + tile, out_w)
+            for y in ty..y_end {
+                let from = origin + y * dy + tx * dx
+                for x in tx..x_end {
+                    std.bytes.store_u32_le_slice(mut dst, (y * out_w + x) * 4, std.bytes.load_u32_le(src, from * 4))
+                    from += dx
+                }
+            }
+            tx += tile
+        }
+        ty += tile
+    }
+    Raster { size, pixels: move pixels, opaque: raster.opaque }
+}

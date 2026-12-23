@@ -1,0 +1,395 @@
+/// PNG: streams rows through an integer box shrink, so memory is O(width), not O(width x height).
+namespace picture
+
+/// Bytes past each row that word-sized loads and stores may touch.
+priv const ROW_SLACK: u64 = 16
+/// Row sums are 16-bit, which holds this many rows of bytes.
+priv const MAX_FACTOR: u32 = 256
+
+priv struct PngInfo {
+    size: Size
+    depth: u32
+    color: u8
+    interlaced: bool
+    /// The first IDAT chunk's length field.
+    idat: u64
+    palette: [u32; 256]
+    /// The tRNS sample that means transparent, for grayscale and RGB.
+    key: Option<[u16; 3]>
+}
+
+priv fn PngInfo.channels(p: PngInfo) -> u32 {
+    match p.color { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+}
+
+priv fn png_info(data: [u8]) -> PngInfo fails { Fault } {
+    if data.len() < 33 || !data[0..8].eq(b"\x89PNG\x0d\x0a\x1a\x0a") || !data[8..16].eq(b"\x00\x00\x00\x0dIHDR") { fail Fault.DecodeFailed }
+    if std.bytes.load_u32_be(data, 29) != std.hash.crc32(data[12..29]) { fail Fault.DecodeFailed }
+    let size = Size { w: std.bytes.load_u32_be(data, 16), h: std.bytes.load_u32_be(data, 20) }
+    let depth = data[24].to_u32()
+    let color = data[25]
+    let depth_ok = match color {
+        0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+        3 => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+        2 | 4 | 6 => depth == 8 || depth == 16,
+        _ => false,
+    }
+    if !depth_ok || size.w == 0 || size.h == 0 || size.w > 0x7fff_ffff || size.h > 0x7fff_ffff || data[26] != 0 || data[27] != 0 || data[28] > 1 {
+        fail Fault.DecodeFailed
+    }
+    let info = PngInfo { size, depth, color, interlaced: data[28] == 1, idat: 0, palette: [0xff00_0000; 256], key: .None }
+    let entries: u64 = 0
+    let at: u64 = 33
+    while true {
+        if at + 12 > data.len() { fail Fault.DecodeFailed }
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let kind = data[at + 4..at + 8]
+        if kind.eq(b"IDAT") {
+            if color == 3 && entries == 0 { fail Fault.DecodeFailed }
+            info.idat = at
+            return info
+        }
+        if len > data.len() - at - 12 { fail Fault.DecodeFailed }
+        let body = data[at + 8..at + 8 + len]
+        let intact = std.bytes.load_u32_be(data, at + 8 + len) == std.hash.crc32(data[at + 4..at + 8 + len])
+        at += 12 + len
+        if kind[0] & 0x20 == 0 {
+            if !intact || !kind.eq(b"PLTE") || entries != 0 || len < 3 { fail Fault.DecodeFailed }
+            entries = std.num.min<u64>(len / 3, 256)
+            for i in 0..entries { info.palette[i] = 0xff00_0000 | std.bytes.load_u24_le(body, i * 3) }
+            continue
+        }
+        // A damaged ancillary chunk is skipped.
+        if !intact || !kind.eq(b"tRNS") { continue }
+        match color {
+            0 => {
+                if len < 2 { fail Fault.DecodeFailed }
+                let k = std.bytes.load_u16_be(body, 0)
+                info.key = .Some([k, k, k])
+            },
+            2 => {
+                if len < 6 { fail Fault.DecodeFailed }
+                info.key = .Some([std.bytes.load_u16_be(body, 0), std.bytes.load_u16_be(body, 2), std.bytes.load_u16_be(body, 4)])
+            },
+            3 => {
+                if entries == 0 { fail Fault.DecodeFailed }
+                if len <= entries {
+                    for i in 0..len { info.palette[i] = (info.palette[i] & 0x00ff_ffff) | (body[i].to_u32() << 24) }
+                }
+            },
+            _ => fail Fault.DecodeFailed,
+        }
+    }
+    fail Fault.DecodeFailed
+}
+
+/// The IDAT payloads joined, with [[INPUT_PAD]] zero bytes after them. A cut-off or damaged chunk
+/// ends the stream but keeps what it holds: the rows may still be complete.
+priv fn png_stream(data: [u8], first: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() - first + INPUT_PAD)
+    let at = first
+    while at + 8 <= data.len() && data[at + 4..at + 8].eq(b"IDAT") {
+        let len = std.bytes.load_u32_be(data, at).to_u64()
+        let rest = data.len() - at - 8
+        out.push_bytes(data[at + 8..at + 8 + std.num.min<u64>(len, rest)])
+        if len + 4 > rest || std.bytes.load_u32_be(data, at + 8 + len) != std.hash.crc32(data[at + 4..at + 8 + len]) { break }
+        at += 12 + len
+    }
+    let pad = [0u8; 16]
+    out.push_bytes(pad)
+    out
+}
+
+/// How many source pixels per side to average into one: as many as leave the wanted size, or more
+/// if that is over [[MAX_DECODE_PIXELS]].
+priv fn png_factor(size: Size, want: Size) -> u32 {
+    let most = std.num.min<u32>(std.num.min<u32>(size.w, size.h), MAX_FACTOR)
+    let factor = std.num.min<u32>(std.num.max<u32>(std.num.min<u32>(size.w / want.w, size.h / want.h), 1), most)
+    while factor < most && (size.w / factor).to_u64() * (size.h / factor).to_u64() > MAX_DECODE_PIXELS { factor += 1 }
+    factor
+}
+
+pub fn decode_png(data: [u8], limit: Size, crop: bool) -> Raster fails { Fault } {
+    let info = png_info(data)?
+    let size = info.size
+    if info.interlaced {
+        // Adam7 passes arrive out of order; needs the whole frame.
+        if size.pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+        let whole = image.decode(data, image.Caps { max_pixels: MAX_DECODE_PIXELS, max_chunks: std.u64.MAX }) catch { e => fail fault_of(e) }
+        let opaque = all_opaque(whole.pixels.view_of())
+        return Raster { size, pixels: move whole.pixels, opaque }
+    }
+    let want = wanted_size(size, output_size(size, limit, crop))
+    let factor = png_factor(size, want)
+    let out = Size { w: size.w / factor, h: size.h / factor }
+    if out.pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+    let stream = png_stream(data, info.idat)
+    png_rows(stream.view_of(), info, factor, out)?
+}
+
+priv fn png_rows(stream: [u8], info: PngInfo, factor: u32, out: Size) -> Raster fails { Fault } {
+    let channels = info.channels()
+    let row_bytes = (info.size.w.to_u64() * (channels * info.depth).to_u64() + 7) / 8
+    let bpp = std.num.max<u64>((channels * info.depth / 8).to_u64(), 1)
+    let z = Inflate.open(stream, row_bytes + 1)?
+    let prev: Vec<u8> = Vec.filled(row_bytes + ROW_SLACK, 0u8)
+    let cur: Vec<u8> = Vec.filled(row_bytes + ROW_SLACK, 0u8)
+    let out_w = out.w.to_u64()
+    let used = out_w * factor.to_u64()
+    let pixels: Vec<u8> = Vec.filled(out_w * out.h.to_u64() * 4, 0u8)
+    // Grayscale and RGB bytes without a transparent key are summed as they are.
+    let plain = info.depth == 8 && (info.color == 0 || info.color == 2) && info.key is .None
+    let lanes: u64 = if plain { channels.to_u64() } else { 4 }
+    let box = BoxSums.new(if factor > 1 { out_w } else { 0 }, factor, lanes, plain)
+    let line: Vec<u8> = Vec.filled(if factor > 1 && !plain { info.size.w.to_u64() * 4 + ROW_SLACK } else { 0 }, 0u8)
+    let opaque = true
+    for y in 0..out.h.to_u64() * factor.to_u64() {
+        let at = z.next(stream, row_bytes + 1)?
+        let raw = z.buffer()[at..at + 1 + row_bytes + ROW_SLACK]
+        let row = cur.view_of_mut()
+        unfilter(raw[0], raw[1..], prev.view_of(), mut row, row_bytes, bpp)?
+        if factor == 1 {
+            let row = pixels.slice_mut(y * out_w * 4, (y + 1) * out_w * 4)
+            expand_row(cur.view_of(), info, mut row)
+            if !plain && !all_opaque(pixels.view_of()[y * out_w * 4..(y + 1) * out_w * 4]) {
+                opaque = false
+                let hidden = pixels.slice_mut(y * out_w * 4, (y + 1) * out_w * 4)
+                clear_hidden(mut hidden)
+            }
+        } else {
+            if plain {
+                box.add_bytes(cur.view_of()[0..used * lanes])
+            } else {
+                let whole = line.slice_mut(0, info.size.w.to_u64() * 4)
+                expand_row(cur.view_of(), info, mut whole)
+                box.add_rgba(line.view_of()[0..used * 4])
+            }
+            if (y + 1) % factor.to_u64() == 0 {
+                let row = y / factor.to_u64()
+                let averages = pixels.slice_mut(row * out_w * 4, (row + 1) * out_w * 4)
+                if !box.finish(mut averages) { opaque = false }
+            }
+        }
+        std.mem.swap(mut prev, mut cur)
+    }
+    Raster { size: out, pixels: move pixels, opaque }
+}
+
+/// Zeroes the color of fully transparent pixels.
+priv fn clear_hidden(mut row: [u8]) {
+    for x in 0..row.len() / 4 {
+        if row[x * 4 + 3] == 0 { std.bytes.store_u32_le_slice(mut row, x * 4, 0) }
+    }
+}
+
+/// Sums of `factor` x `factor` source pixels per output pixel.
+priv struct BoxSums {
+    factor: u64
+    lanes: u64
+    /// Column sums of raw bytes, while the rows of this block were opaque.
+    columns: Vec<i16>
+    /// Premultiplied r, g, b and alpha sums, once a row of this block was not.
+    sums: Vec<u32>
+    translucent: bool
+}
+
+priv fn BoxSums.new(out_w: u64, factor: u32, lanes: u64, plain: bool) -> BoxSums {
+    let f = factor.to_u64()
+    BoxSums { factor: f, lanes, columns: Vec.filled(out_w * f * lanes + 16, 0i16), sums: Vec.filled(if plain { 0 } else { out_w * 4 }, 0u32), translucent: false }
+}
+
+@overflow(wrap)
+priv fn BoxSums.add_bytes(mut b: BoxSums, row: [u8]) {
+    let columns = b.columns.view_of_mut()
+    let n = row.len()
+    let at: u64 = 0
+    while at + 16 <= n {
+        let sum = std.simd.i16x16.load_slice(columns, at) + std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, at))
+        std.simd.i16x16.store_slice(sum, mut columns, at)
+        at += 16
+    }
+    while at < n {
+        columns[at] = columns[at] + row[at].to_i16()
+        at += 1
+    }
+}
+
+@overflow(wrap)
+priv fn BoxSums.add_rgba(mut b: BoxSums, row: [u8]) {
+    if !b.translucent {
+        if all_opaque(row) { return b.add_bytes(row) }
+        b.translucent = true
+        // Opaque rows so far weigh 255 each.
+        for x in 0..b.sums.len() / 4 {
+            let s = b.block(x)
+            b.sums[x * 4] = s[0] * 255
+            b.sums[x * 4 + 1] = s[1] * 255
+            b.sums[x * 4 + 2] = s[2] * 255
+            b.sums[x * 4 + 3] = s[3]
+        }
+    }
+    let sums = b.sums.view_of_mut()
+    let at: u64 = 0
+    for x in 0..sums.len() / 4 {
+        let acc = std.simd.u32x4.load_slice(sums, x * 4)
+        for _ in 0..b.factor {
+            let p = std.bytes.load_u32_le(row, at)
+            let a = p >> 24
+            acc += std.simd.u32x4.from_array([p & 255, (p >> 8) & 255, (p >> 16) & 255, 1]) * std.simd.u32x4.splat(a)
+            at += 4
+        }
+        std.simd.u32x4.store_slice(acc, mut sums, x * 4)
+    }
+}
+
+/// The byte sums of output pixel `x`; the fourth is meaningless with fewer than four lanes.
+@overflow(wrap) @inline(always)
+priv fn BoxSums.block(b: BoxSums, x: u64) -> [u32; 4] {
+    if b.factor <= 16 && b.lanes >= 3 {
+        // 16 x 16 bytes sum to less than 2^16.
+        let from = x * b.factor * b.lanes
+        let columns = b.columns.view_of()[from..from + b.factor * b.lanes + 8]
+        let acc = std.simd.i16x8.splat(0)
+        for i in 0..b.factor { acc += std.simd.i16x8.load_slice(columns, i * b.lanes) }
+        let t = [0u8; 16]
+        std.simd.i16x8.store(acc, mut t, 0)
+        let v = std.bytes.load_u64_le(t, 0)
+        return [(v & 0xffff).to_u32(), ((v >> 16) & 0xffff).to_u32(), ((v >> 32) & 0xffff).to_u32(), (v >> 48).to_u32()]
+    }
+    let s = [0u32; 4]
+    let columns = b.columns.view_of()[x * b.factor * b.lanes..(x + 1) * b.factor * b.lanes]
+    if b.lanes == 1 {
+        for i in 0..b.factor { s[0] += columns[i].to_u16().to_u32() }
+    } else if b.lanes == 3 {
+        for i in 0..b.factor {
+            s[0] += columns[i * 3].to_u16().to_u32()
+            s[1] += columns[i * 3 + 1].to_u16().to_u32()
+            s[2] += columns[i * 3 + 2].to_u16().to_u32()
+        }
+    } else {
+        for i in 0..b.factor {
+            s[0] += columns[i * 4].to_u16().to_u32()
+            s[1] += columns[i * 4 + 1].to_u16().to_u32()
+            s[2] += columns[i * 4 + 2].to_u16().to_u32()
+            s[3] += columns[i * 4 + 3].to_u16().to_u32()
+        }
+    }
+    s
+}
+
+/// Writes one row of averages and starts the next block. True when the row is opaque.
+@overflow(wrap)
+priv fn BoxSums.finish(mut b: BoxSums, mut row: [u8]) -> bool {
+    let area = (b.factor * b.factor).to_u32()
+    let opaque = !b.translucent
+    if opaque {
+        // Exact for sums below 2^24 and areas up to 2^16.
+        let recip = ((1u64 << 40) + area.to_u64() - 1) / area.to_u64()
+        let half = area / 2
+        for x in 0..row.len() / 4 {
+            let s = b.block(x)
+            let r = (((s[0] + half).to_u64() * recip) >> 40).to_u32()
+            let p = if b.lanes == 1 { r * 0x0001_0101 } else {
+                r | ((((s[1] + half).to_u64() * recip) >> 40).to_u32() << 8) | ((((s[2] + half).to_u64() * recip) >> 40).to_u32() << 16)
+            }
+            std.bytes.store_u32_le_slice(mut row, x * 4, p | 0xff00_0000)
+        }
+    } else {
+        for x in 0..row.len() / 4 {
+            let alpha = b.sums[x * 4 + 3]
+            let p = if alpha == 0 { 0 } else {
+                let half = alpha / 2
+                ((b.sums[x * 4] + half) / alpha) | (((b.sums[x * 4 + 1] + half) / alpha) << 8)
+                    | (((b.sums[x * 4 + 2] + half) / alpha) << 16) | (((alpha + area / 2) / area) << 24)
+            }
+            std.bytes.store_u32_le_slice(mut row, x * 4, p)
+        }
+        b.translucent = false
+    }
+    let columns = b.columns.view_of_mut()
+    std.slice.fill<i16>(mut columns, 0i16)
+    opaque
+}
+
+/// Expands one unfiltered row to RGBA8; 16-bit samples keep their high byte.
+@overflow(wrap)
+priv fn expand_row(cur: [u8], info: PngInfo, mut out: [u8]) {
+    let w = out.len() / 4
+    let depth = info.depth
+    let step = (depth / 8).to_u64()
+    match info.color {
+        0 => {
+            let key = if info.key is .Some(k) { k[0].to_u32() } else { 0x1_0000 }
+            if depth == 16 {
+                for x in 0..w {
+                    let v = cur[x * 2].to_u32()
+                    let a = if (v << 8) | cur[x * 2 + 1].to_u32() == key { 0u32 } else { 0xff00_0000 }
+                    std.bytes.store_u32_le_slice(mut out, x * 4, v * 0x0001_0101 | a)
+                }
+                return
+            }
+            let mask = (1u32 << depth) - 1
+            let scale = 255 / mask
+            for x in 0..w {
+                let bit = x * depth.to_u64()
+                let v = (cur[bit >> 3].to_u32() >> (8 - depth - (bit & 7).to_u32())) & mask
+                let a = if v == key & 0xff && key <= 0xffff { 0u32 } else { 0xff00_0000 }
+                std.bytes.store_u32_le_slice(mut out, x * 4, v * scale * 0x0001_0101 | a)
+            }
+        },
+        2 => {
+            if info.key is .Some(k) {
+                let rgb = [0u32; 3]
+                for x in 0..w {
+                    let hidden = true
+                    for c in 0..3u64 {
+                        let at = (x * 3 + c) * step
+                        rgb[c] = cur[at].to_u32()
+                        let whole = if depth == 16 { (rgb[c] << 8) | cur[at + 1].to_u32() } else { rgb[c] }
+                        let want = if depth == 16 { k[c].to_u32() } else { k[c].to_u32() & 0xff }
+                        if whole != want { hidden = false }
+                    }
+                    let a = if hidden { 0u32 } else { 0xff00_0000 }
+                    std.bytes.store_u32_le_slice(mut out, x * 4, rgb[0] | (rgb[1] << 8) | (rgb[2] << 16) | a)
+                }
+            } else if depth == 16 {
+                for x in 0..w {
+                    let p = cur[x * 6].to_u32() | (cur[x * 6 + 2].to_u32() << 8) | (cur[x * 6 + 4].to_u32() << 16)
+                    std.bytes.store_u32_le_slice(mut out, x * 4, p | 0xff00_0000)
+                }
+            } else {
+                let order = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+                let alpha = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+                let x: u64 = 0
+                while x + 4 <= w {
+                    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(cur, x * 3), order) | alpha, mut out, x * 4)
+                    x += 4
+                }
+                while x < w {
+                    std.bytes.store_u32_le_slice(mut out, x * 4, std.bytes.load_u24_le(cur, x * 3) | 0xff00_0000)
+                    x += 1
+                }
+            }
+        },
+        3 => {
+            let mask = (1u32 << depth) - 1
+            for x in 0..w {
+                let bit = x * depth.to_u64()
+                let v = (cur[bit >> 3].to_u32() >> (8 - depth - (bit & 7).to_u32())) & mask
+                std.bytes.store_u32_le_slice(mut out, x * 4, info.palette[v & 255])
+            }
+        },
+        4 => {
+            for x in 0..w {
+                std.bytes.store_u32_le_slice(mut out, x * 4, cur[x * 2 * step].to_u32() * 0x0001_0101 | (cur[(x * 2 + 1) * step].to_u32() << 24))
+            }
+        },
+        _ => {
+            if depth == 8 {
+                let _ = std.slice.copy_bytes(mut out, cur[0..w * 4])
+            } else {
+                for x in 0..w * 4 { out[x] = cur[x * 2] }
+            }
+        },
+    }
+}

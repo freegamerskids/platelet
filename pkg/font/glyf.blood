@@ -1,0 +1,528 @@
+/// Outlines from `glyf` and `gvar`.
+namespace font
+
+/// Points, and deltas per tuple, that one outline may take. Composite glyphs can refer to each other
+/// so that a small file asks for billions; real glyphs stay far below.
+priv const MAX_WORK: u64 = 1_000_000
+priv const COMPONENT_WORK: u64 = 1000
+priv const MAX_DEPTH: u32 = 16
+
+/// `x' = xx * x + yx * y + dx`, `y' = xy * x + yy * y + dy`.
+@derive(Copy)
+priv struct Affine { xx: f32, xy: f32, yx: f32, yy: f32, dx: f32, dy: f32 }
+
+priv const IDENTITY: Affine = Affine { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, dx: 0.0, dy: 0.0 }
+
+/// A glyph still to draw. `leads` marks the one whose left side bearing places the whole outline:
+/// the glyph asked for, or its component with USE_MY_METRICS.
+@derive(Copy)
+priv struct Part { glyph: u32, place: Affine, depth: u32, leads: bool }
+
+/// The working memory of one outline.
+priv struct Sketch {
+    x: Vec<f32>
+    y: Vec<f32>
+    on_curve: Vec<bool>
+    /// The last point of each contour. Empty when points don't pull on each other: in composite
+    /// glyphs, where they stand for components.
+    ends: Vec<u32>
+    /// Variation deltas of the points and then the four phantom points.
+    dx: Vec<f32>
+    dy: Vec<f32>
+    // One tuple of `gvar`: its deltas in file order, and spread over the points.
+    packed_x: Vec<f32>
+    packed_y: Vec<f32>
+    spread_x: Vec<f32>
+    spread_y: Vec<f32>
+    touched: Vec<bool>
+    shared: Vec<u32>
+    private: Vec<u32>
+    parts: Vec<Part>
+    work: u64
+}
+
+priv fn new_sketch() -> Sketch {
+    Sketch {
+        x: [], y: [], on_curve: [], ends: [], dx: [], dy: [], packed_x: [], packed_y: [], spread_x: [], spread_y: [],
+        touched: [], shared: [], private: [], parts: [], work: MAX_WORK,
+    }
+}
+
+/// Takes `n` from what is left of [[MAX_WORK]]; false if that is not enough.
+priv fn spend(mut s: Sketch, n: u64) -> bool {
+    if n > s.work { s.work = 0; return false }
+    s.work -= n
+    true
+}
+
+/// Appends the glyph's outline, in font units with y up, to `out`.
+pub fn Font.outline(f: Font, glyph: u32, at: view Coords, mut out: base.Path) {
+    let s = new_sketch()
+    let varied = f.gvar != NO_TABLE && !at.is_default()
+    let first = out.points.len()
+    // The outline moves so that its origin, the first phantom point, is at 0.
+    let origin: f32 = 0.0
+    s.parts.push(Part { glyph, place: IDENTITY, depth: 0, leads: true })
+    while s.parts.try_pop() is .Some(part) {
+        let d = glyph_bytes(f, part.glyph)
+        if d.len() < 10 { continue }
+        let contours = i16_at(d, 0)
+        let from = s.parts.len()
+        let count: u64 = 0
+        if contours < 0 {
+            count = read_components(d, part, mut s)
+        } else {
+            if !read_points(d, contours.to_u64(), mut s) { continue }
+            count = s.x.len()
+        }
+        let shift: f32 = 0.0
+        if varied {
+            vary(f, part.glyph, at, count, mut s)
+            shift = s.dx[count]
+        }
+        if part.leads { origin = i16_at(d, 2).to_f32() - left_bearing(f, part.glyph, i16_at(d, 2)).to_f32() + shift }
+        if contours < 0 {
+            place_components(part, from, varied, mut s)
+        } else {
+            draw(part.place, varied, mut s, mut out)
+        }
+    }
+    if origin != 0.0 {
+        let i = first
+        while i < out.points.len() { out.points[i] -= origin; i += 2 }
+    }
+}
+
+/// A glyph's data; empty for glyphs that draw nothing.
+priv fn glyph_bytes(f: Font, glyph: u32) -> [u8] {
+    let glyf = bytes_of(f, f.glyf)
+    let loca = bytes_of(f, f.loca)
+    let i = glyph.to_u64()
+    if glyph >= f.glyph_count || (i + 2) * (if f.long_loca { 4u64 } else { 2u64 }) > loca.len() { return glyf[0..0] }
+    let start = if f.long_loca { u32_at(loca, i * 4).to_u64() } else { u16_at(loca, i * 2).to_u64() * 2 }
+    let next = if f.long_loca { u32_at(loca, i * 4 + 4).to_u64() } else { u16_at(loca, i * 2 + 2).to_u64() * 2 }
+    let end = std.num.min<u64>(next, glyf.len())
+    if start >= end { glyf[0..0] } else { glyf[start..end] }
+}
+
+/// The left side bearing in `hmtx`, or `x_min` if the table is cut short.
+priv fn left_bearing(f: Font, glyph: u32, x_min: i32) -> i32 {
+    let hmtx = bytes_of(f, f.hmtx)
+    let full = f.advance_count.to_u64()
+    let i = glyph.to_u64()
+    let at = if i < full { i * 4 + 2 } else { full * 4 + (i - full) * 2 }
+    if at + 2 > hmtx.len() { x_min } else { i16_at(hmtx, at) }
+}
+
+/// Reads a simple glyph into `x`, `y`, `on_curve` and `ends`; false if it is damaged.
+priv fn read_points(d: [u8], contours: u64, mut s: Sketch) -> bool {
+    s.x.clear()
+    s.y.clear()
+    s.on_curve.clear()
+    s.ends.clear()
+    if contours == 0 { return true }
+    let at = 10 + contours * 2
+    if at + 2 > d.len() { return false }
+    let count: u64 = 0
+    for i in 0..contours {
+        let end = u16_at(d, 10 + i * 2)
+        if end.to_u64() < count { return false }
+        s.ends.push(end)
+        count = end.to_u64() + 1
+    }
+    if !spend(mut s, count) { return false }
+    at += 2 + u16_at(d, at).to_u64()
+    // The flags are read twice: once to find the coordinates, once with them.
+    let flags = at
+    let x_at: u64 = 0
+    let x_size: u64 = 0
+    let seen: u64 = 0
+    while seen < count {
+        if at >= d.len() { return false }
+        let flag = u8_at(d, at)
+        let times: u64 = 1
+        at += 1
+        if flag & 8 != 0 { times += u8_at(d, at).to_u64(); at += 1 }
+        times = std.num.min<u64>(times, count - seen)
+        x_size += times * (if flag & 2 != 0 { 1u64 } else if flag & 16 != 0 { 0u64 } else { 2u64 })
+        seen += times
+    }
+    x_at = at
+    let y_at = at + x_size
+    let x: i32 = 0
+    let y: i32 = 0
+    let flag_at = flags
+    seen = 0
+    while seen < count {
+        let flag = u8_at(d, flag_at)
+        let times: u64 = 1
+        flag_at += 1
+        if flag & 8 != 0 { times += u8_at(d, flag_at).to_u64(); flag_at += 1 }
+        times = std.num.min<u64>(times, count - seen)
+        for _ in 0..times {
+            if flag & 2 != 0 {
+                let v = u8_at(d, x_at).to_i32()
+                x += if flag & 16 != 0 { v } else { 0 - v }
+                x_at += 1
+            } else if flag & 16 == 0 {
+                x += i16_at(d, x_at)
+                x_at += 2
+            }
+            if flag & 4 != 0 {
+                let v = u8_at(d, y_at).to_i32()
+                y += if flag & 32 != 0 { v } else { 0 - v }
+                y_at += 1
+            } else if flag & 32 == 0 {
+                y += i16_at(d, y_at)
+                y_at += 2
+            }
+            s.x.push(x.to_f32())
+            s.y.push(y.to_f32())
+            s.on_curve.push(flag & 1 != 0)
+        }
+        seen += times
+    }
+    y_at <= d.len()
+}
+
+/// Appends a composite glyph's components to `parts`, each placed relative to the glyph, and returns
+/// how many there are. Components attached by point numbers get offset 0.
+priv fn read_components(d: [u8], parent: Part, mut s: Sketch) -> u64 {
+    s.ends.clear()
+    let count: u64 = 0
+    if parent.depth >= MAX_DEPTH { return 0 }
+    let at: u64 = 10
+    while at + 6 <= d.len() && spend(mut s, COMPONENT_WORK) {
+        let flags = u16_at(d, at)
+        let glyph = u16_at(d, at + 2)
+        at += 4
+        let p = IDENTITY
+        let offsets = flags & 2 != 0
+        if flags & 1 != 0 {
+            if offsets { p.dx = i16_at(d, at).to_f32(); p.dy = i16_at(d, at + 2).to_f32() }
+            at += 4
+        } else {
+            if offsets { p.dx = i8_at(d, at).to_f32(); p.dy = i8_at(d, at + 1).to_f32() }
+            at += 2
+        }
+        if flags & 8 != 0 {
+            p.xx = f2dot14_at(d, at)
+            p.yy = p.xx
+            at += 2
+        } else if flags & 0x40 != 0 {
+            p.xx = f2dot14_at(d, at)
+            p.yy = f2dot14_at(d, at + 2)
+            at += 4
+        } else if flags & 0x80 != 0 {
+            p.xx = f2dot14_at(d, at)
+            p.xy = f2dot14_at(d, at + 2)
+            p.yx = f2dot14_at(d, at + 4)
+            p.yy = f2dot14_at(d, at + 6)
+            at += 8
+        }
+        // SCALED_COMPONENT_OFFSET without UNSCALED_COMPONENT_OFFSET.
+        if flags & 0x1800 == 0x800 {
+            p.dx *= (p.xx * p.xx + p.xy * p.xy).sqrt()
+            p.dy *= (p.yx * p.yx + p.yy * p.yy).sqrt()
+        }
+        s.parts.push(Part { glyph, place: p, depth: parent.depth + 1, leads: parent.leads && flags & 0x200 != 0 })
+        count += 1
+        if flags & 0x20 == 0 { break }
+    }
+    count
+}
+
+@inline
+priv fn i8_at(d: [u8], at: u64) -> i32 { u8_at(d, at).to_u8().to_i8().to_i32() }
+
+/// Moves the components from `from` on by their deltas and into the space of the whole outline, and
+/// turns them around: `parts` is a stack, and the first component is drawn first.
+priv fn place_components(parent: Part, from: u64, varied: bool, mut s: Sketch) {
+    let p = parent.place
+    let count = s.parts.len() - from
+    for i in 0..count {
+        let part = s.parts[from + i]
+        let c = part.place
+        if varied { c.dx += s.dx[i]; c.dy += s.dy[i] }
+        part.place = Affine {
+            xx: p.xx * c.xx + p.yx * c.xy, xy: p.xy * c.xx + p.yy * c.xy,
+            yx: p.xx * c.yx + p.yx * c.yy, yy: p.xy * c.yx + p.yy * c.yy,
+            dx: p.xx * c.dx + p.yx * c.dy + p.dx, dy: p.xy * c.dx + p.yy * c.dy + p.dy,
+        }
+        s.parts[from + i] = part
+    }
+    for i in 0..count / 2 { s.parts.swap(from + i, from + count - 1 - i) }
+}
+
+/// Draws the points read by [[read_points]].
+priv fn draw(p: Affine, varied: bool, mut s: Sketch, mut out: base.Path) {
+    for i in 0..s.x.len() {
+        let x = if varied { s.x[i] + s.dx[i] } else { s.x[i] }
+        let y = if varied { s.y[i] + s.dy[i] } else { s.y[i] }
+        s.x[i] = p.xx * x + p.yx * y + p.dx
+        s.y[i] = p.xy * x + p.yy * y + p.dy
+    }
+    let start: u64 = 0
+    for end in s.ends {
+        let next = end.to_u64() + 1
+        // A lone point is an anchor, not a shape.
+        if next - start > 1 { draw_contour(s, start, next, mut out) }
+        start = next
+    }
+}
+
+/// Points off the curve are control points; between two of them lies an implied point on it.
+priv fn draw_contour(s: Sketch, start: u64, end: u64, mut out: base.Path) {
+    let first = start
+    while first < end && !s.on_curve[first] { first += 1 }
+    let (x0, y0) = if first < end {
+        (s.x[first], s.y[first])
+    } else {
+        ((s.x[start] + s.x[end - 1]) * 0.5, (s.y[start] + s.y[end - 1]) * 0.5)
+    }
+    let count = end - start
+    // The point after the start, and how many follow until the contour is back there.
+    let i = if first + 1 < end { first + 1 } else { start }
+    let left = if first < end { count - 1 } else { count }
+    out.move_to(x0, y0)
+    let curved = false
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    while left > 0 {
+        let x = s.x[i]
+        let y = s.y[i]
+        if s.on_curve[i] {
+            if curved { out.quad_to(cx, cy, x, y) } else { out.line_to(x, y) }
+            curved = false
+        } else {
+            if curved { out.quad_to(cx, cy, (cx + x) * 0.5, (cy + y) * 0.5) }
+            curved = true
+            cx = x
+            cy = y
+        }
+        i = if i + 1 < end { i + 1 } else { start }
+        left -= 1
+    }
+    if curved { out.quad_to(cx, cy, x0, y0) }
+    out.close()
+}
+
+/// Sums the deltas of `gvar` at `at` for a glyph with `count` points (or components) into `dx` and
+/// `dy`, which get four more items for the phantom points.
+priv fn vary(f: Font, glyph: u32, at: view Coords, count: u64, mut s: Sketch) {
+    let total = count + 4
+    zero(mut s.dx, total)
+    zero(mut s.dy, total)
+    let gvar = bytes_of(f, f.gvar)
+    let axes = at.values.len()
+    if glyph >= u16_at(gvar, 12) || u16_at(gvar, 4).to_u64() != axes { return }
+    let g = glyph.to_u64()
+    let long = u16_at(gvar, 14) & 1 != 0
+    let data = u32_at(gvar, 16).to_u64()
+    let start = data + (if long { u32_at(gvar, 20 + g * 4).to_u64() } else { u16_at(gvar, 20 + g * 2).to_u64() * 2 })
+    let end = data + (if long { u32_at(gvar, 24 + g * 4).to_u64() } else { u16_at(gvar, 22 + g * 2).to_u64() * 2 })
+    if start >= end || end > gvar.len() { return }
+    let d = gvar[start..end]
+    let tuples = u16_at(d, 0)
+    let next = u16_at(d, 2).to_u64()
+    let share_all = true
+    if tuples & 0x8000 != 0 {
+        let (after, all) = read_point_numbers(d, next, mut s.shared)
+        next = after
+        share_all = all
+    }
+    let header: u64 = 4
+    for _ in 0..tuples & 0xfff {
+        if header + 4 > d.len() || next >= d.len() { return }
+        let body = next
+        let size = u16_at(d, header).to_u64()
+        let index = u16_at(d, header + 2)
+        next = body + size
+        header += 4
+        let scalar = tuple_scalar(gvar, d, header, index, at)
+        if index & 0x8000 != 0 { header += axes * 2 }
+        if index & 0x4000 != 0 { header += axes * 4 }
+        if scalar == 0.0 || size == 0 { continue }
+        if !spend(mut s, total) { return }
+        let bytes = d[0..std.num.min<u64>(next, d.len())]
+        let all = share_all
+        let own = index & 0x2000 != 0
+        if own {
+            let (after, every) = read_point_numbers(bytes, body, mut s.private)
+            body = after
+            all = every
+        }
+        let packed = if all { total } else if own { s.private.len() } else { s.shared.len() }
+        if packed > total && !spend(mut s, packed) { return }
+        body = read_deltas(bytes, body, packed, mut s.packed_x)
+        read_deltas(bytes, body, packed, mut s.packed_y)
+        if all {
+            for i in 0..total {
+                s.dx[i] += s.packed_x[i] * scalar
+                s.dy[i] += s.packed_y[i] * scalar
+            }
+            continue
+        }
+        zero(mut s.spread_x, total)
+        zero(mut s.spread_y, total)
+        s.touched.clear()
+        for _ in 0..total { s.touched.push(false) }
+        for i in 0..packed {
+            let point = (if own { s.private[i] } else { s.shared[i] }).to_u64()
+            if point >= total { continue }
+            s.spread_x[point] = s.packed_x[i]
+            s.spread_y[point] = s.packed_y[i]
+            s.touched[point] = true
+        }
+        let first: u64 = 0
+        for i in 0..s.ends.len() {
+            let after = s.ends[i].to_u64() + 1
+            fill_contour(s.touched, first, after, s.x, mut s.spread_x)
+            fill_contour(s.touched, first, after, s.y, mut s.spread_y)
+            first = after
+        }
+        for i in 0..total {
+            s.dx[i] += s.spread_x[i] * scalar
+            s.dy[i] += s.spread_y[i] * scalar
+        }
+    }
+}
+
+priv fn zero(mut v: Vec<f32>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0.0) }
+}
+
+/// How much of a tuple applies: the product over the axes. The peak, and with bit 0x4000 the start
+/// and end, are at `header`; without bit 0x8000 the peak is one of the shared tuples.
+priv fn tuple_scalar(gvar: [u8], d: [u8], header: u64, index: u32, at: view Coords) -> f32 {
+    let axes = at.values.len()
+    let embedded = index & 0x8000 != 0
+    let shared = (index & 0xfff).to_u64()
+    if !embedded && shared >= u16_at(gvar, 6).to_u64() { return 0.0 }
+    let peaks = u32_at(gvar, 8).to_u64() + shared * axes * 2
+    let ranges = if embedded { header + axes * 2 } else { header }
+    let scalar: f32 = 1.0
+    for a in 0..axes {
+        let peak = if embedded { f2dot14_at(d, header + a * 2) } else { f2dot14_at(gvar, peaks + a * 2) }
+        let start = std.f32.min(peak, 0.0)
+        let end = std.f32.max(peak, 0.0)
+        if index & 0x4000 != 0 {
+            start = f2dot14_at(d, ranges + a * 2)
+            end = f2dot14_at(d, ranges + (axes + a) * 2)
+        }
+        scalar *= axis_scalar(start, peak, end, at.values[a])
+        if scalar == 0.0 { break }
+    }
+    scalar
+}
+
+/// Reads packed point numbers; returns the offset after them, and whether they stand for all points.
+priv fn read_point_numbers(d: [u8], from: u64, mut out: Vec<u32>) -> (u64, bool) {
+    out.clear()
+    let at = from + 1
+    let count = u8_at(d, from).to_u64()
+    if count == 0 { return (at, true) }
+    if count & 0x80 != 0 { count = ((count & 0x7f) << 8) | u8_at(d, at).to_u64(); at += 1 }
+    let point: u32 = 0
+    while out.len() < count && at < d.len() {
+        let control = u8_at(d, at)
+        at += 1
+        let run = std.num.min<u64>((control & 0x7f).to_u64() + 1, count - out.len())
+        for _ in 0..run {
+            if control & 0x80 != 0 { point += u16_at(d, at); at += 2 } else { point += u8_at(d, at); at += 1 }
+            out.push(point)
+        }
+    }
+    (at, false)
+}
+
+/// Reads `count` packed deltas, 0 for those the data ends before; returns the offset after them.
+priv fn read_deltas(d: [u8], from: u64, count: u64, mut out: Vec<f32>) -> u64 {
+    out.clear()
+    let at = from
+    while out.len() < count {
+        // Past the end this is a run of zeros.
+        let control = if at < d.len() { u8_at(d, at) } else { 0x80u32 }
+        at += 1
+        let run = std.num.min<u64>((control & 0x3f).to_u64() + 1, count - out.len())
+        let kind = control & 0xc0
+        for _ in 0..run {
+            if kind == 0x80 {
+                out.push(0.0)
+            } else if kind == 0x40 {
+                out.push(i16_at(d, at).to_f32())
+                at += 2
+            } else if kind == 0 {
+                out.push(i8_at(d, at).to_f32())
+                at += 1
+            } else {
+                out.push(u32_at(d, at).to_i32().to_f32())
+                at += 4
+            }
+        }
+    }
+    at
+}
+
+/// Gives the points of a contour that a tuple leaves out the deltas of their neighbors: in between
+/// two, interpolated by where the point is in the default outline `rest`.
+priv fn fill_contour(touched: [bool], start: u64, end: u64, rest: [f32], mut deltas: Vec<f32>) {
+    let first = start
+    while first < end && !touched[first] { first += 1 }
+    if first == end { return }
+    let before = first
+    for i in first + 1..end {
+        if touched[i] {
+            fill_between(before + 1, i, before, i, rest, mut deltas)
+            before = i
+        }
+    }
+    // Around the end of the contour, from the last given delta to the first.
+    fill_between(before + 1, end, before, first, rest, mut deltas)
+    fill_between(start, first, before, first, rest, mut deltas)
+}
+
+priv fn fill_between(from: u64, to: u64, a: u64, b: u64, rest: [f32], mut deltas: Vec<f32>) {
+    if from >= to { return }
+    let (low, high) = if rest[a] <= rest[b] { (a, b) } else { (b, a) }
+    let x0 = rest[low]
+    let x1 = rest[high]
+    let d0 = deltas[low]
+    let d1 = deltas[high]
+    if x0 == x1 {
+        // Two deltas for one place cancel out unless they agree.
+        let d = if d0 == d1 { d0 } else { 0.0f32 }
+        for i in from..to { deltas[i] = d }
+        return
+    }
+    let slope = (d1 - d0) / (x1 - x0)
+    for i in from..to {
+        let x = rest[i]
+        deltas[i] = if x <= x0 { d0 } else if x >= x1 { d1 } else { d0 + (x - x0) * slope }
+    }
+}
+
+/// How much wider a glyph gets by its phantom points, for fonts without `HVAR`: its own, or those of
+/// the component with USE_MY_METRICS.
+priv fn phantom_advance_delta(f: Font, glyph: u32, at: view Coords) -> f32 {
+    if f.gvar == NO_TABLE { return 0.0 }
+    let s = new_sketch()
+    let leader = Part { glyph, place: IDENTITY, depth: 0, leads: true }
+    while true {
+        let d = glyph_bytes(f, leader.glyph)
+        let contours = i16_at(d, 0)
+        let count: u64 = if contours > 0 { u16_at(d, 8 + contours.to_u64() * 2).to_u64() + 1 } else { 0 }
+        let deeper = false
+        if contours < 0 {
+            s.parts.clear()
+            count = read_components(d, leader, mut s)
+            for part in s.parts { if part.leads { leader = part; deeper = true } }
+        }
+        if !deeper {
+            vary(f, leader.glyph, at, count, mut s)
+            return s.dx[count + 1] - s.dx[count]
+        }
+    }
+    0.0
+}

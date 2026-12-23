@@ -1,0 +1,8 @@
+/// Font fallback, line breaking and glyph positions of a paragraph.
+Package {
+    name: "text"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "base" }, Dep { name: "font" }]
+}

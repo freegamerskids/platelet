@@ -1,0 +1,82 @@
+/// Characters to glyphs: `cmap` formats 4 and 12.
+namespace font
+
+@derive(Copy, Eq, Show)
+priv enum CmapKind { Empty, Groups, Segments, Symbol }
+
+/// The subtable with the most characters: all of Unicode, then its first plane, then a symbol font's.
+priv fn pick_cmap(f: Font) -> (Table, CmapKind) {
+    let whole = table_range(f, b"cmap")
+    let d = bytes_of(f, whole)
+    let best = whole
+    let kind: CmapKind = .Empty
+    let rank: u32 = 0
+    for i in 0..u16_at(d, 2).to_u64() {
+        let record = 4 + i * 8
+        if record + 8 > d.len() { break }
+        let platform = u16_at(d, record)
+        let encoding = u16_at(d, record + 2)
+        let start = u32_at(d, record + 4).to_u64()
+        if start >= d.len() { continue }
+        let format = u16_at(d, start)
+        let unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
+        let (found, score) = if unicode && format == 12 {
+            (CmapKind.Groups, 3u32)
+        } else if unicode && format == 4 {
+            (CmapKind.Segments, 2u32)
+        } else if platform == 3 && encoding == 0 && format == 4 {
+            (CmapKind.Symbol, 1u32)
+        } else {
+            (CmapKind.Empty, 0u32)
+        }
+        if score > rank {
+            rank = score
+            kind = found
+            best = Table { start: whole.start + start, end: whole.end }
+        }
+    }
+    (best, kind)
+}
+
+/// Format 12: sorted groups of characters with consecutive glyphs.
+priv fn cmap_groups(d: [u8], ch: u32) -> u32 {
+    if d.len() < 16 { return 0 }
+    let low: u64 = 0
+    let high = std.num.min<u64>(u32_at(d, 12).to_u64(), (d.len() - 16) / 12)
+    while low < high {
+        let mid = (low + high) / 2
+        let at = 16 + mid * 12
+        let first = u32_at(d, at)
+        if ch < first {
+            high = mid
+        } else if ch > u32_at(d, at + 4) {
+            low = mid + 1
+        } else {
+            return std.num.min<u64>(u32_at(d, at + 8).to_u64() + (ch - first).to_u64(), 0xffff_ffff).to_u32()
+        }
+    }
+    0
+}
+
+/// Format 4: segments sorted by their last character, in four parallel arrays.
+priv fn cmap_segments(d: [u8], ch: u32) -> u32 {
+    if ch > 0xffff { return 0 }
+    let size = (u16_at(d, 6) & 0xfffe).to_u64()
+    let count = size / 2
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        if u16_at(d, 14 + mid * 2) < ch { low = mid + 1 } else { high = mid }
+    }
+    if low == count { return 0 }
+    let starts = 16 + size + low * 2
+    let first = u16_at(d, starts)
+    if ch < first { return 0 }
+    let delta = u16_at(d, starts + size)
+    let offset = u16_at(d, starts + size * 2)
+    if offset == 0 { return (ch + delta) & 0xffff }
+    // The offset counts from its own position in the file.
+    let id = u16_at(d, starts + size * 2 + offset.to_u64() + (ch - first).to_u64() * 2)
+    if id == 0 { 0 } else { (id + delta) & 0xffff }
+}

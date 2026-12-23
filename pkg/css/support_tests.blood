@@ -1,0 +1,88 @@
+namespace css
+
+/// Builds a wire tree.
+priv struct Doc { nodes: Vec<u32>, bytes: Vec<u8>, count: u32 }
+
+priv const ROOT: u32 = std.u32.MAX
+
+priv fn new_doc() -> Doc { Doc { nodes: [], bytes: [], count: 0 } }
+
+priv fn put_text(mut d: Doc, text: str) {
+    d.nodes.push(d.bytes.len().to_u32())
+    d.nodes.push(text.len().to_u32())
+    for i in 0..text.len() { d.bytes.push(text.byte(i)) }
+}
+
+/// Adds an element, given like `tag#id.class.class`, and returns its index.
+priv fn put(mut d: Doc, parent: u32, what: str, style: str) -> u32 {
+    let tag: str = ""
+    let id: str = ""
+    let class: str = ""
+    let into: u8 = 't'
+    for i in 0..what.len() {
+        let c = what.byte(i)
+        if c == '#' || c == '.' {
+            into = c
+            if c == '.' && !class.is_empty() { class.push(" ") }
+            continue
+        }
+        let piece: str = std.text.from_utf8_lossy([c])
+        if into == 't' { tag.push(piece) } else if into == '#' { id.push(piece) } else { class.push(piece) }
+    }
+    d.nodes.push(0)
+    d.nodes.push(parent)
+    put_text(mut d, tag)
+    put_text(mut d, id)
+    put_text(mut d, class)
+    put_text(mut d, style)
+    put_text(mut d, "")
+    d.count += 1
+    d.count - 1
+}
+
+priv fn put_words(mut d: Doc, parent: u32, text: str) -> u32 {
+    d.nodes.push(1)
+    d.nodes.push(parent)
+    for _ in 0..4u32 { put_text(mut d, "") }
+    put_text(mut d, text)
+    d.count += 1
+    d.count - 1
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    for shift in [0u32, 8, 16, 24] { out.push((v >> shift).to_u8()) }
+}
+
+priv fn wire_of(d: Doc) -> Vec<u8> {
+    let out: Vec<u8> = b"PLT1"
+    push_u32(mut out, d.count)
+    push_u32(mut out, d.bytes.len().to_u32())
+    for v in d.nodes { push_u32(mut out, v) }
+    out.push_bytes(d.bytes)
+    out
+}
+
+priv const CARD: base.Size = base.Size { w: 1200.0, h: 630.0 }
+
+priv fn styled(css: str, d: Doc) -> Styles fails { TreeError } {
+    let wire = wire_of(d)
+    let tree = Tree.read(wire)?
+    Sheet.parse(css).compute(tree, CARD)
+}
+
+/// The style of a `<div class="a">` with these declarations, alone in a plain `<div>`.
+priv fn one(declarations: str) -> Style fails { TreeError } {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "")
+    let _ = put(mut d, root, "div.a", "")
+    let styles = styled(".a{$declarations}", d)?
+    styles.of[1].clone()
+}
+
+priv fn ignored(css: str) -> Vec<str> { Sheet.parse(css).skipped.clone() }
+
+priv fn len(px: f32, pct: f32) -> Len { Len { auto: false, px, pct } }
+priv fn rgb(r: u8, g: u8, b: u8) -> base.Color { base.Color { r, g, b, a: 255 } }
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> base.Color { base.Color { r, g, b, a } }
+priv fn left_is(s: Style, px: f32) -> bool { s.inset.left == len(px, 0.0) }
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }

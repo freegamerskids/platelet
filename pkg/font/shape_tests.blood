@@ -1,0 +1,123 @@
+namespace font
+
+priv fn parse_hex(text: str) -> u32 {
+    let value: u32 = 0
+    for ch in text.chars() { value = value * 16 + (if ch >= 'a' { ch - 'a' + 10 } else { ch - '0' }) }
+    value
+}
+
+priv fn show_glyph(g: Glyph) -> str { "${g.id}:${g.cluster}:${g.advance}:${g.dx}:${g.dy}" }
+
+/// Shapes the texts of a file written by testdata/shapes.py and compares the glyphs; returns how many texts there were.
+priv fn check_shapes(text: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error, Malformed, std.Overflow } {
+    let name = ""
+    let f = load_font("odd_lookups.ttf")?
+    let count: u64 = 0
+    let bad: u64 = 0
+    for line in text.lines() {
+        let fields = line.split(" ")
+        if fields[0] != name {
+            name = fields[0].clone()
+            f = load_font(name)?
+        }
+        let at = f.coords(std.num.parse_f64(fields[1])?.to_f32())
+        let chars: Vec<u32> = []
+        for ch in fields[3].split(",") { chars.push(parse_hex(ch)) }
+        let got: Vec<Glyph> = []
+        f.shape(chars, at, fields[2] == "1", mut got)
+        let same = true
+        let shown = ""
+        for g in got {
+            shown.push(show_glyph(g))
+            shown.push(",")
+        }
+        let want = fields[4].split(",")
+        if want.len() != got.len() { same = false }
+        for i in 0..std.num.min(want.len(), got.len()) {
+            let parts = want[i].split(":")
+            let g = got[i]
+            if std.num.parse_u64(parts[0])? != g.id || std.num.parse_u64(parts[1])? != g.cluster { same = false }
+            if !near(g.advance, std.num.parse_f64(parts[2])?.to_f32(), 0.6) { same = false }
+            if !near(g.dx, std.num.parse_f64(parts[3])?.to_f32(), 0.6) || !near(g.dy, std.num.parse_f64(parts[4])?.to_f32(), 0.6) { same = false }
+        }
+        if !same {
+            bad += 1
+            if bad < 12 { std.test.fail_msg("$name ${fields[1]} ${fields[2]} ${fields[3]}:\n  got  $shown\n  want ${fields[4]}") }
+        }
+        count += 1
+    }
+    if bad > 0 { std.test.fail_msg("$bad of $count texts differ") }
+    count
+}
+
+test "glyphs, clusters and positions are those of HarfBuzz" {
+    provide { std.sys.SystemFs } {
+        assert check_shapes(load("pkg/font/testdata/shapes.txt")?.to_str()?)? == 600
+    }
+}
+
+/// Shapes a text that reaches every lookup with a copy of the font damaged from byte `from` on, `rounds` times, and
+/// returns how many glyphs came out in total.
+priv fn shape_damaged(f: Font, tag: [u8], rounds: u32, seed: u32) -> u64 {
+    let start = 0u64
+    let len = f.table(tag).len()
+    for i in 0..u16_at(f.data, 4).to_u64() {
+        if f.data.view_of()[12 + i * 16..16 + i * 16].eq(tag) { start = u32_at(f.data, 20 + i * 16).to_u64() }
+    }
+    let text: Vec<u32> = []
+    let words = "ffi\u{301}\u{323}st\u{301} papqx yxb kabnabc macd zactzuvw eghd rab avTowaj goh mon oos s\u{200d}t\u{200c}\u{301}\u{304} xtsxs wsjstsj xststj w\u{e9}\u{328}q\u{301}"
+    for ch in words.chars() {
+        let c: u32 = ch
+        text.push(c)
+    }
+    let at = f.coords(733.0)
+    let total: u64 = 0
+    let random = seed
+    for round in 0..rounds {
+        let copy = Font { data: f.data.clone(), ..f }
+        for _ in 0..1 + round % 12 {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+            let where_at = start + (random >> 8).to_u64() % len
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+            // Small numbers make for rules that still match, large ones for reads far away.
+            copy.data[where_at] = if random & 0x100 != 0 { ((random >> 16) & 7).to_u8() } else { (random >> 16).to_u8() }
+        }
+        let out: Vec<Glyph> = []
+        copy.shape(text, at, true, mut out)
+        total += out.len()
+    }
+    total
+}
+
+test "damaged layout tables never trap" {
+    provide { std.sys.SystemFs } {
+        for name in ["odd_lookups.ttf", "inter-latin-wght-normal.ttf"] {
+            let f = load_font(name)?
+            for tag in [b"GSUB", b"GPOS", b"GDEF"] { assert shape_damaged(f, tag, 150, 7) > 0 }
+        }
+    }
+}
+
+test "a table of nothing but rules that match everything ends soon" {
+    provide { std.sys.SystemFs } {
+        // Every offset leads somewhere inside the table, and every count is large.
+        let f = load_font("odd_lookups.ttf")?
+        let text: Vec<u32> = Vec.filled(3000, 0x61u32)
+        let at = f.coords(400.0)
+        for fill in [0u8, 1, 2, 3, 4, 6, 7, 8, 9, 255] {
+            for tag in [b"GSUB", b"GPOS"] {
+                for keep in [0u64, 10, 80, 300] {
+                    let copy = Font { data: f.data.clone(), ..f }
+                    for i in 0..u16_at(f.data, 4).to_u64() {
+                        if !f.data.view_of()[12 + i * 16..16 + i * 16].eq(tag) { continue }
+                        let start = u32_at(f.data, 20 + i * 16).to_u64()
+                        for j in start + keep..start + u32_at(f.data, 24 + i * 16).to_u64() { copy.data[j] = if j % 2 == 0 { 0 } else { fill } }
+                    }
+                    let out: Vec<Glyph> = []
+                    copy.shape(text, at, true, mut out)
+                    assert out.len() <= 16_384 + 3000 * 64
+                }
+            }
+        }
+    }
+}

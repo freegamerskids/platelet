@@ -1,0 +1,430 @@
+/// A resumable zlib decoder for PNG rows. `std.compress` and `image` inflate a whole stream at
+/// once, which for a large PNG costs more memory than a Worker has; this one keeps a window.
+namespace picture
+
+priv const LIT_BITS: u32 = 11
+priv const LIT_MASK: u64 = (1u64 << LIT_BITS.to_u64()) - 1
+priv const DIST_BITS: u32 = 8
+priv const HISTORY: u64 = 32_768
+/// Room past the fill limit: the longest match plus a 16-byte overshoot.
+priv const SLACK: u64 = 320
+/// Zero bytes the caller keeps after the compressed data, so refills never test for its end.
+pub const INPUT_PAD: u64 = 16
+
+// Table entry: bits 0..4 are the bits to drop (code plus extra). Three kinds:
+// - LITERALS: one to three, their count in 6..7 and their bytes from 8.
+// - 6..7 is below 3: that many literals from 8, then a match whose length less 3 is in 24..
+// - SINGLE: the code length in 8..11 and the base value or subtable offset in 16..; in a subtable
+//   link, 0..4 is the subtable's index width.
+priv const DROP: u32 = 31
+priv const LITERALS: u32 = 0x20
+priv const ONE: u32 = 0x40
+priv const SINGLE: u32 = 0xc0
+priv const SPECIAL: u32 = 0x8000
+priv const SUBTABLE: u32 = 0x4000
+priv const STOP: u32 = 0x2000
+
+priv const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@derive(Copy, Eq)
+priv enum Phase { Header, Codes, Stored, Done }
+
+@derive(Copy)
+priv struct BitState { at: u64, acc: u64, n: u64 }
+
+pub struct Inflate {
+    priv bits: BitState
+    priv phase: Phase
+    priv final_block: bool
+    priv stored: u64
+    priv lit: [u32; 8192]
+    priv dist: [u32; 1024]
+    priv window: Vec<u8>
+    /// Decoded bytes end here; the caller has taken those before `taken`.
+    priv filled: u64
+    priv taken: u64
+}
+
+/// Starts a zlib stream. `src` is the stream followed by [[INPUT_PAD]] zero bytes; every call
+/// takes the same `src`. `chunk` is the most the caller will ask [[Inflate.next]] for.
+pub fn Inflate.open(src: [u8], chunk: u64) -> Inflate fails { Fault } {
+    if src.len() < INPUT_PAD + 2 { fail Fault.DecodeFailed }
+    let head = src[0].to_u32() * 256 + src[1].to_u32()
+    if src[0] & 15 != 8 || src[0] >> 4 > 7 || head % 31 != 0 || src[1] & 0x20 != 0 { fail Fault.DecodeFailed }
+    Inflate {
+        bits: BitState { at: 2, acc: 0, n: 0 }, phase: .Header, final_block: false, stored: 0,
+        lit: [0; 8192], dist: [0; 1024],
+        window: Vec.filled(HISTORY + chunk + std.num.max<u64>(chunk, 65_536) + SLACK, 0u8), filled: 0, taken: 0,
+    }
+}
+
+/// The offset in [[Inflate.buffer]] of the next `count` bytes.
+pub fn Inflate.next(mut z: Inflate, src: [u8], count: u64) -> u64 fails { Fault } {
+    let limit = z.window.len() - SLACK
+    if z.filled - z.taken < count {
+        if z.taken + count > limit || z.filled >= limit {
+            let keep = std.num.min<u64>(z.taken, if z.filled > HISTORY { z.filled - HISTORY } else { 0 })
+            z.window.copy_within(0, keep, z.filled - keep)
+            z.filled -= keep
+            z.taken -= keep
+        }
+        z.fill(src, limit)?
+        if z.filled - z.taken < count { fail Fault.DecodeFailed }
+    }
+    let at = z.taken
+    z.taken += count
+    at
+}
+
+pub fn Inflate.buffer(z: Inflate) -> [u8] { z.window.view_of() }
+
+priv fn Inflate.fill(mut z: Inflate, src: [u8], limit: u64) fails { Fault } {
+    let end = src.len() - INPUT_PAD
+    while z.filled < limit && z.phase != .Done {
+        match z.phase {
+            .Header => z.block_header(src)?,
+            .Codes => {
+                let out = z.window.view_of_mut()
+                if inflate_codes(src, z.lit, z.dist, mut out, mut z.bits, mut z.filled, limit)? { z.finish_block() }
+            },
+            .Stored => {
+                let count = std.num.min<u64>(z.stored, limit - z.filled)
+                if count > end - std.num.min<u64>(z.bits.at, end) { fail Fault.DecodeFailed }
+                z.window.copy_from_slice(z.filled, src, z.bits.at, count)
+                z.bits.at += count
+                z.filled += count
+                z.stored -= count
+                if z.stored == 0 { z.finish_block() }
+            },
+            .Done => (),
+        }
+        // Whole bytes still in the bit buffer were not consumed yet.
+        if z.bits.at - z.bits.n / 8 > end { fail Fault.DecodeFailed }
+    }
+}
+
+priv fn Inflate.finish_block(mut z: Inflate) { z.phase = if z.final_block { .Done } else { .Header } }
+
+@overflow(wrap) @inline(always)
+priv fn BitState.refill(mut b: BitState, src: [u8]) fails { Fault } {
+    if src.len() < 8 || b.at > src.len() - 8 { fail Fault.DecodeFailed }
+    b.acc |= std.bytes.load_u64_le(src, b.at) << b.n
+    b.at += (63 - b.n) >> 3
+    b.n |= 56
+}
+
+@overflow(wrap)
+priv fn BitState.take(mut b: BitState, src: [u8], count: u64) -> u32 fails { Fault } {
+    if b.n < count { b.refill(src)? }
+    let v = b.acc & ((1u64 << count) - 1)
+    b.acc >>= count
+    b.n -= count
+    v.to_u32()
+}
+
+priv fn Inflate.block_header(mut z: Inflate, src: [u8]) fails { Fault } {
+    z.final_block = z.bits.take(src, 1)? == 1
+    let kind = z.bits.take(src, 2)?
+    if kind == 0 {
+        // Back to the byte after this one: whole bytes in the bit buffer are unread.
+        let at = z.bits.at - z.bits.n / 8
+        if at + 4 > src.len() - INPUT_PAD { fail Fault.DecodeFailed }
+        let len = std.bytes.load_u16_le(src, at).to_u64()
+        if len ^ 0xffff != std.bytes.load_u16_le(src, at + 2).to_u64() { fail Fault.DecodeFailed }
+        z.bits = BitState { at: at + 4, acc: 0, n: 0 }
+        z.stored = len
+        z.phase = .Stored
+        if len == 0 { z.finish_block() }
+        return
+    }
+    if kind == 3 { fail Fault.DecodeFailed }
+    let lens = [0u8; 320]
+    let lits: u64 = 288
+    let dists: u64 = 32
+    if kind == 1 {
+        for i in 0..288u64 { lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+        for i in 288..320u64 { lens[i] = 5 }
+    } else {
+        lits = z.bits.take(src, 5)?.to_u64() + 257
+        dists = z.bits.take(src, 5)?.to_u64() + 1
+        let codes = z.bits.take(src, 4)?.to_u64() + 4
+        if lits > 286 { fail Fault.DecodeFailed }
+        let code_lens = [0u8; 19]
+        for i in 0..codes { code_lens[CODE_ORDER[i]] = z.bits.take(src, 3)?.to_u8() }
+        build_table(code_lens, .Plain, 7, mut z.dist)?
+        let i: u64 = 0
+        while i < lits + dists {
+            if z.bits.n < 16 { z.bits.refill(src)? }
+            let e = z.dist[z.bits.acc & 127]
+            if e & SPECIAL != 0 { fail Fault.DecodeFailed }
+            let _ = z.bits.take(src, (e & DROP).to_u64())?
+            let sym = (e >> 8) & 0xff
+            if sym < 16 {
+                lens[i] = sym.to_u8()
+                i += 1
+                continue
+            }
+            let value: u8 = 0
+            let run = if sym == 16 {
+                if i == 0 { fail Fault.DecodeFailed }
+                value = lens[i - 1]
+                3 + z.bits.take(src, 2)?
+            } else if sym == 17 {
+                3 + z.bits.take(src, 3)?
+            } else {
+                11 + z.bits.take(src, 7)?
+            }
+            if i + run.to_u64() > lits + dists { fail Fault.DecodeFailed }
+            for _ in 0..run {
+                lens[i] = value
+                i += 1
+            }
+        }
+        if lens[256] == 0 { fail Fault.DecodeFailed }
+    }
+    build_table(lens[0..lits], .Literals, LIT_BITS, mut z.lit)?
+    build_table(lens[lits..lits + dists], .Distances, DIST_BITS, mut z.dist)?
+    z.phase = .Codes
+}
+
+@derive(Copy, Eq)
+priv enum Alphabet { Plain, Literals, Distances }
+
+priv fn entry_of(kind: Alphabet, sym: u64, len: u32) -> u32 {
+    match kind {
+        .Plain => LITERALS | ONE | (sym.to_u32() << 8) | len,
+        .Literals => {
+            if sym < 256 { return LITERALS | ONE | (sym.to_u32() << 8) | len }
+            if sym == 256 { return SINGLE | SPECIAL | STOP | len }
+            if sym > 285 { return SINGLE | SPECIAL }
+            SINGLE | (LENGTH_BASE[sym - 257].to_u32() << 16) | (len << 8) | (len + LENGTH_EXTRA[sym - 257].to_u32())
+        },
+        .Distances => {
+            if sym > 29 { return SPECIAL }
+            (DIST_BASE[sym].to_u32() << 16) | (len << 8) | (len + DIST_EXTRA[sym].to_u32())
+        },
+    }
+}
+
+/// Fills `table` for canonical code lengths. An unused slot holds [[SPECIAL]] alone, which the
+/// decoder refuses; an over-full code is refused here.
+priv fn build_table(lens: [u8], kind: Alphabet, bits: u32, mut table: [u32]) fails { Fault } {
+    let counts = [0u32; 16]
+    for len in lens { counts[len] += 1 }
+    counts[0] = 0
+    let next = [0u32; 16]
+    let code: u32 = 0
+    let longest: u32 = 0
+    for len in 1..16u32 {
+        code = (code + counts[len - 1]) << 1
+        next[len] = code
+        if counts[len] > 0 {
+            longest = len
+            if code + counts[len] > 1u32 << len { fail Fault.DecodeFailed }
+        }
+    }
+    let size = 1u64 << bits
+    for i in 0..size { table[i] = SINGLE | SPECIAL }
+    // The longest code behind each primary slot sizes that slot's subtable.
+    let deepest = [0u8; 4096]
+    if longest > bits {
+        let codes = next
+        for len in lens {
+            if len == 0 { continue }
+            let c = codes[len]
+            codes[len] = c + 1
+            if len.to_u32() > bits {
+                let slot = reversed(c, len.to_u32()).to_u64() & (size - 1)
+                if len > deepest[slot] { deepest[slot] = len }
+            }
+        }
+    }
+    let free = size
+    for sym in 0..lens.len() {
+        let len = lens[sym].to_u32()
+        if len == 0 { continue }
+        let c = reversed(next[len], len).to_u64()
+        next[len] += 1
+        let entry = entry_of(kind, sym, len)
+        if len <= bits {
+            let at = c
+            while at < size {
+                table[at] = entry
+                at += 1u64 << len
+            }
+            continue
+        }
+        let slot = c & (size - 1)
+        let sub_bits = deepest[slot].to_u32() - bits
+        let sub_size = 1u64 << sub_bits
+        if table[slot] & SUBTABLE == 0 {
+            if free + sub_size > table.len() { fail Fault.DecodeFailed }
+            for i in free..free + sub_size { table[i] = SINGLE | SPECIAL }
+            table[slot] = SINGLE | SPECIAL | SUBTABLE | (free.to_u32() << 16) | sub_bits
+            free += sub_size
+        }
+        let base = (table[slot] >> 16).to_u64()
+        let at = c >> bits
+        while at < sub_size {
+            table[base + at] = entry
+            at += 1u64 << (len - bits)
+        }
+    }
+    if kind == .Literals { join_symbols(mut table, size) }
+}
+
+/// Joins literals, and a match length after them, that fit one lookup. Slots go from last to
+/// first because the later symbols' slots are always lower, so those are not joined yet when read.
+@overflow(wrap)
+priv fn join_symbols(mut table: [u32], size: u64) {
+    let i = size
+    while i > 0 {
+        i -= 1
+        let e = table[i]
+        let used: u32 = 0
+        let count: u32 = 0
+        let bytes: u32 = 0
+        while count < 3 && e & LITERALS != 0 && used + (e & DROP) <= LIT_BITS {
+            bytes |= (e & 0xff00) << (count * 8)
+            used += e & DROP
+            count += 1
+            e = table[i >> used.to_u64()]
+        }
+        let drop = e & DROP
+        if count < 3 && e & (LITERALS | SPECIAL) == 0 && used + drop <= LIT_BITS {
+            let extra = ((i >> used.to_u64()).to_u32() & ((1u32 << drop) - 1)) >> ((e >> 8) & 15)
+            table[i] = (((e >> 16) + extra - 3) << 24) | bytes | (count * ONE) | (used + drop)
+        } else if count > 0 {
+            table[i] = LITERALS | bytes | (count * ONE) | used
+        }
+    }
+}
+
+/// The low `len` bits (1 to 15) of `code`, back to front.
+@overflow(wrap)
+priv fn reversed(code: u32, len: u32) -> u32 {
+    let v = ((code >> 1) & 0x5555) | ((code & 0x5555) << 1)
+    v = ((v >> 2) & 0x3333) | ((v & 0x3333) << 2)
+    v = ((v >> 4) & 0x0f0f) | ((v & 0x0f0f) << 4)
+    (((v >> 8) & 0xff) | ((v & 0xff) << 8)) >> (16 - len)
+}
+
+/// Writes an entry's literals and drops its bits.
+@overflow(wrap) @inline(always)
+priv fn put_literals(e: u32, mut out: [u8], mut pos: u64, mut acc: u64, mut n: u64) {
+    std.bytes.store_u32_le_slice(mut out, pos, e >> 8)
+    pos += ((e >> 6) & 3).to_u64()
+    acc >>= (e & DROP).to_u64()
+    n -= (e & DROP).to_u64()
+}
+
+/// Decodes literals and matches until the block ends (true) or `filled` reaches `limit` (false).
+@overflow(wrap)
+priv fn inflate_codes(src: [u8], lit: view [u32; 8192], dist: view [u32; 1024], mut out: [u8], mut bits: BitState, mut filled: u64, limit: u64) -> bool fails { Fault } {
+    let at = bits.at
+    let acc = bits.acc
+    let n = bits.n
+    let pos = filled
+    if src.len() < 8 || limit + SLACK > out.len() { fail Fault.DecodeFailed }
+    let last = src.len() - 8
+    let ended = false
+    while pos < limit {
+        if at > last { fail Fault.DecodeFailed }
+        acc |= std.bytes.load_u64_le(src, at) << n
+        at += (63 - n) >> 3
+        n |= 56
+        // Three lookups of at most 12 bits leave 20 for a length and its extra bits.
+        let e = lit[acc & LIT_MASK]
+        if e & LITERALS != 0 {
+            put_literals(e, mut out, mut pos, mut acc, mut n)
+            e = lit[acc & LIT_MASK]
+            if e & LITERALS != 0 {
+                put_literals(e, mut out, mut pos, mut acc, mut n)
+                e = lit[acc & LIT_MASK]
+                if e & LITERALS != 0 {
+                    put_literals(e, mut out, mut pos, mut acc, mut n)
+                    e = lit[acc & LIT_MASK]
+                    if e & LITERALS != 0 {
+                        put_literals(e, mut out, mut pos, mut acc, mut n)
+                        continue
+                    }
+                }
+            }
+        }
+        let length = (e >> 24).to_u64() + 3
+        if e & SINGLE == SINGLE {
+            if e & SUBTABLE != 0 {
+                let sub = (acc >> LIT_BITS.to_u64()) & ((1u64 << (e & DROP).to_u64()) - 1)
+                e = lit[((e >> 16) & 0x3fff).to_u64() + sub & 8191]
+                if e & LITERALS != 0 {
+                    put_literals(e, mut out, mut pos, mut acc, mut n)
+                    continue
+                }
+            }
+            let drop = (e & DROP).to_u64()
+            if e & SPECIAL != 0 {
+                if e & STOP == 0 { fail Fault.DecodeFailed }
+                acc >>= drop
+                n -= drop
+                ended = true
+                break
+            }
+            length = (e >> 16).to_u64() + ((acc & ((1u64 << drop) - 1)) >> ((e >> 8) & 15).to_u64())
+            acc >>= drop
+            n -= drop
+        } else {
+            put_literals(e, mut out, mut pos, mut acc, mut n)
+        }
+        // Without a test: whether this is needed is hard to predict.
+        if at > last { fail Fault.DecodeFailed }
+        acc |= std.bytes.load_u64_le(src, at) << n
+        at += (63 - n) >> 3
+        n |= 56
+        let d = dist[acc & 255]
+        if d & SPECIAL != 0 {
+            if d & SUBTABLE == 0 { fail Fault.DecodeFailed }
+            let sub = (acc >> 8) & ((1u64 << (d & 63).to_u64()) - 1)
+            d = dist[((d >> 16) & 0x3fff).to_u64() + sub & 1023]
+            if d & SPECIAL != 0 { fail Fault.DecodeFailed }
+        }
+        let drop = (d & 63).to_u64()
+        let distance = (d >> 16).to_u64() + ((acc & ((1u64 << drop) - 1)) >> ((d >> 8) & 15).to_u64())
+        acc >>= drop
+        n -= drop
+        if distance > pos { fail Fault.DecodeFailed }
+        copy_match(mut out, pos, distance, length)
+        pos += length
+    }
+    bits = BitState { at, acc, n }
+    filled = pos
+    ended
+}
+
+/// Copies an LZ77 match, writing up to 16 bytes past its end.
+@overflow(wrap) @inline(always)
+priv fn copy_match(mut out: [u8], pos: u64, distance: u64, length: u64) {
+    let end = pos + length
+    let to = pos
+    if distance >= 16 {
+        while to < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, to - distance), mut out, to)
+            to += 16
+        }
+        return
+    }
+    let step = distance
+    if distance < 8 {
+        // Lay down eight bytes, then copy from a multiple of the period that is at least 8.
+        for i in 0..8u64 { out[to + i] = out[to + i - distance] }
+        to += 8
+        step = distance * ((7 + distance) / distance)
+    }
+    while to < end {
+        std.bytes.store_u64_le_slice(mut out, to, std.bytes.load_u64_le(out, to - step))
+        to += 8
+    }
+}

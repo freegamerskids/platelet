@@ -1,0 +1,407 @@
+namespace text
+
+// Expected widths and lines are HarfBuzz's (uharfbuzz) for the same fonts, variations and text, scaled to the size.
+
+priv const FOX: str = "The quick brown fox jumps over the lazy dog"
+
+priv fn open(name: str) -> font.Font needs { std.sys.Fs } fails { std.sys.IoError, font.Error } {
+    let path = "fixtures/fonts/$name-wght-normal.ttf"
+    // The tests run in this folder or in the workspace's.
+    if !std.sys.Fs.exists(path)? { path = "../../$path" }
+    font.Font.open(std.sys.Fs.read(path)?)?
+}
+
+/// Faces 0 and 1 are Inter's two files, 2 is Anybody.
+priv fn fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError, font.Error } {
+    let f = Fonts.new()
+    f.add("Inter", open("inter-latin")?)
+    f.add("Inter", open("inter-latin-ext")?)
+    f.add("Anybody", open("anybody-latin")?)
+    f
+}
+
+priv fn style(size: f32) -> base.TextStyle {
+    base.TextStyle { families: 0, size, weight: 400.0, italic: false, letter_spacing: 0.0, line_height: -1.0, transform: .None }
+}
+
+priv fn options(strut: base.TextStyle) -> Options {
+    Options { white_space: .Normal, word_break: .Normal, align: .Start, ellipsis: false, clamp: 0, strut }
+}
+
+priv fn lists() -> Vec<Vec<str>> { [["Inter", "sans-serif"], ["Anybody"], ["Nothing"]] }
+
+/// One span with the strut's style.
+priv fn plain(f: Fonts, text: str, o: Options) -> Paragraph {
+    let bytes = std.bytes.of_str(text)
+    Paragraph.new(f, lists(), bytes, [Span { start: 0, end: bytes.len().to_u32(), style: o.strut, node: 7 }], o)
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.03 }
+
+/// Glyphs and width of each line. Lines are told apart by their baseline.
+priv fn rows(l: Lines) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let y: f32 = -1.0
+    for r in l.runs {
+        if r.baseline != y { out.push((0, 0.0)) }
+        y = r.baseline
+        let k = out.len() - 1
+        out[k] = (out[k].0 + r.glyphs.len(), r.x + r.width)
+    }
+    out
+}
+
+priv fn check_rows(l: Lines, want: [(u64, f32)]) needs { std.test.Asserts } {
+    let got = rows(l)
+    std.test.assert_eq("lines", got.len(), want.len())
+    for i in 0..std.num.min<u64>(got.len(), want.len()) {
+        if got[i].0 != want[i].0 || !near(got[i].1, want[i].1) {
+            std.test.fail_msg("line $i has ${got[i].0} glyphs in ${got[i].1}, not ${want[i].0} in ${want[i].1}")
+        }
+    }
+}
+
+/// How a text breaks when every piece gets its own line: where a line can end.
+priv fn pieces(text: str, word_break: base.WordBreak) -> str {
+    let none = Fonts.new()
+    let p = plain(none, text, Options { word_break, ..options(style(10.0)) })
+    let chars: Vec<u32> = []
+    for c in text.chars() {
+        let char: u32 = c
+        chars.push(char)
+    }
+    let out = ""
+    for i in 0..p.pieces.len() {
+        if i > 0 { out.push("|") }
+        for k in p.pieces[i].start..p.pieces[i].end { out.push_scalar(chars[k]) }
+    }
+    out
+}
+
+test "widths are HarfBuzz's" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        for (families, weight, size, text, width) in [
+            (0u32, 400.0f32, 16.0f32, FOX, 339.82f32), (0, 700.0, 32.0, "AVATAR To. Wave", 277.606), (1, 800.0, 40.0, "Listening Now", 318.048),
+            (1, 100.0, 24.0, "Taylor & Friends", 159.852), (0, 550.0, 20.0, "office waffles 10:30 -> x", 230.142), (0, 400.0, 20.0, "e\u{301}", 11.66),
+        ] {
+            let p = plain(f, text, options(base.TextStyle { families, weight, ..style(size) }))
+            // HarfBuzz rounds advances and kerning between two masters to whole units.
+            if (p.max_width - width).abs() > 0.05 { std.test.fail_msg("$text: ${p.max_width}, not $width") }
+            let l = p.lines(p.max_width)
+            assert l.runs.len() == 1
+            assert l.runs[0].x == 0.0 && l.runs[0].node == 7 && l.runs[0].weight == weight
+            assert l.runs[0].width == p.max_width
+        }
+    }
+}
+
+test "a sentence wraps at the last space that fits" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let p = plain(f, FOX, options(style(16.0)))
+        assert near(p.min_width, 47.406)
+        check_rows(p.lines(40.0), [(3, 29.117), (5, 41.055), (5, 47.406), (3, 23.422), (5, 45.594), (4, 33.312), (3, 24.023), (4, 30.688), (3, 29.203)])
+        check_rows(p.lines(100.0), [(9, 74.672), (9, 75.328), (10, 83.406), (12, 92.914)])
+        check_rows(p.lines(150.0), [(15, 126.578), (18, 139.852), (8, 64.391)])
+        check_rows(p.lines(200.0), [(19, 154.5), (23, 180.82)])
+        check_rows(p.lines(320.0), [(39, 306.117), (3, 29.203)])
+        check_rows(p.lines(p.max_width), [(43, 339.82)])
+        check_rows(p.lines(std.f32.INFINITY), [(43, 339.82)])
+        check_rows(plain(f, FOX, Options { white_space: .NoWrap, ..options(style(16.0)) }).lines(40.0), [(43, 339.82)])
+    }
+}
+
+test "measure agrees with lines at every width, and nothing is wider than asked" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let text = "Wave-like  soft\u{ad}hyphen\u{ad}ation — 東京都、日本。\tŁódź\n1234567890 done?"
+        let modes: [base.WhiteSpace; 5] = [.Normal, .NoWrap, .Pre, .PreWrap, .PreLine]
+        let breaks: [base.WordBreak; 3] = [.Normal, .Anywhere, .All]
+        for white_space in modes {
+            for word_break in breaks {
+                for clamp in [0u32, 2] {
+                    let o = Options { white_space, word_break, clamp, ellipsis: clamp == 2, ..options(style(20.0)) }
+                    let p = plain(f, text, o)
+                    assert p.min_width <= p.max_width
+                    for i in 0..90 {
+                        let width = i.to_f32() * 6.5
+                        let l = p.lines(width)
+                        assert l.size == p.measure(width)
+                        if clamp == 0 && width >= p.min_width { assert l.size.w <= width + 0.02 }
+                    }
+                    if clamp == 0 {
+                        assert near(p.measure(p.max_width).w, p.max_width)
+                        assert p.measure(p.max_width).h == p.measure(100_000.0).h
+                        assert p.measure(p.min_width).w <= p.min_width + 0.02
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "an overflowing line is cut where the ellipsis fits" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let p = plain(f, FOX, Options { white_space: .NoWrap, ellipsis: true, ..options(style(16.0)) })
+        let ellipsis = f.faces[0].font.glyph(0x2026)
+        // "The quick" is 74.672 and the ellipsis 13.828; "The quick " with its space is 79.172.
+        let l = p.lines(90.0)
+        check_rows(l, [(10, 88.5)])
+        assert l.runs[0].glyphs[9].glyph == ellipsis
+        assert near(l.runs[0].glyphs[9].x, 74.672)
+        // The space stays, as in Chrome.
+        check_rows(p.lines(93.5), [(11, 93.0)])
+        // One character is always left.
+        assert rows(p.lines(0.0))[0].0 == 2
+        check_rows(p.lines(p.max_width), [(43, 339.82)])
+    }
+}
+
+test "clamp ends the last line with an ellipsis if there is more" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let o = Options { clamp: 2, ..options(style(16.0)) }
+        let p = plain(f, FOX, o)
+        check_rows(p.lines(100.0), [(9, 74.672), (10, 89.156)])
+        check_rows(p.lines(200.0), [(19, 154.5), (23, 180.82)])
+        assert p.measure(100.0).h == 2.0 * p.measure(400.0).h
+        // The ellipsis has to make room for itself.
+        let tight = p.lines(80.0)
+        assert tight.size.w <= 80.0 && rows(tight).len() == 2
+    }
+}
+
+test "characters come from the first font that has them" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        // L with stroke and z with acute are only in Inter's second file.
+        let l = plain(f, "Łódź", options(style(20.0))).lines(500.0)
+        assert [r.face for r in l.runs] == [1, 0, 1]
+        assert near(l.runs[1].x, 11.895) && near(l.runs[2].x, 36.133) && near(l.size.w, 47.178)
+        // Two styles in one line, with one baseline.
+        let text = "Hello World"
+        let big = base.TextStyle { families: 1, ..style(20.0) }
+        let spans = [Span { start: 0, end: 6, style: style(20.0), node: 1 }, Span { start: 6, end: 11, style: big, node: 2 }]
+        let two = Paragraph.new(f, lists(), std.bytes.of_str(text), spans, options(style(20.0))).lines(500.0)
+        assert [r.face for r in two.runs] == [0, 2] && [r.node for r in two.runs] == [1, 2]
+        assert near(two.runs[1].x, 53.828) && near(two.size.w, 111.528)
+        assert two.runs[0].baseline == two.runs[1].baseline
+
+        assert f.face_for([" 'iNTER' "], 400.0, false, 0x141) == .Some(1)
+        assert f.face_for(["serif", "Anybody", "Inter"], 400.0, false, 'a') == .Some(2)
+        assert f.face_for(["Anybody"], 400.0, false, 0x141) == .Some(1)
+        assert f.face_for(["Inter"], 400.0, false, 0x6771) == .None
+        assert f.missing(std.bytes.of_str("a東\t京 東\u{200d}\u{fe0f}\u{2009}Ł")) == [0x4eac, 0x6771]
+    }
+}
+
+test "the nearest weight is found in the order of CSS" {
+    // From the example in CSS Fonts: which of 100, 300, 400, 600, 700 and 900 stands in.
+    let have = [100.0f32, 300.0, 400.0, 600.0, 700.0, 900.0]
+    for (want, best) in [(200.0f32, 100.0f32), (350.0, 300.0), (450.0, 400.0), (500.0, 400.0), (550.0, 600.0), (650.0, 700.0), (800.0, 900.0), (950.0, 900.0)] {
+        let found: f32 = 0.0
+        let rank = std.u64.MAX
+        for w in have {
+            let r = weight_rank(want, w, w)
+            if r < rank {
+                rank = r
+                found = w
+            }
+        }
+        std.test.assert_eq("for $want", found, best)
+    }
+    assert weight_rank(400.0, 500.0, 500.0) < weight_rank(400.0, 300.0, 300.0)
+    assert weight_rank(400.0, 300.0, 300.0) < weight_rank(400.0, 600.0, 600.0)
+    assert weight_rank(850.0, 100.0, 900.0) == 0
+}
+
+test "letter spacing follows every character and turns ligatures off" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        assert near(plain(f, FOX, options(base.TextStyle { letter_spacing: 2.0, ..style(16.0) })).max_width, 425.82)
+        let l = plain(f, "office", options(base.TextStyle { letter_spacing: -0.5, ..style(16.0) })).lines(100.0)
+        assert near(l.size.w, 40.156)
+        assert near(l.runs[0].glyphs[1].x, 9.594 - 0.5)
+        // A mark belongs to its letter.
+        assert near(plain(f, "e\u{301}", options(base.TextStyle { letter_spacing: 2.0, ..style(20.0) })).max_width, 13.66)
+    }
+}
+
+/// The characters a paragraph keeps, and "/" for the end of a line.
+priv fn shown(text: str, transform: base.TextTransform, white_space: base.WhiteSpace) -> str {
+    let bytes = std.bytes.of_str(text)
+    let s = Source.new(bytes, [Span { start: 0, end: bytes.len().to_u32(), style: base.TextStyle { transform, ..style(10.0) }, node: 0 }], white_space)
+    let out = ""
+    for c in s.chars { out.push_scalar(if c == '\n' { '/' } else { c }) }
+    out
+}
+
+test "text-transform" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        assert near(plain(f, "Hello Straße", options(base.TextStyle { transform: .Uppercase, ..style(20.0) })).max_width, 159.854)
+    }
+    assert shown("ñandú ελλάδα жук ﬁn ß", .Uppercase, .Normal) == "ÑANDÚ ΕΛΛΆΔΑ ЖУК FIN SS"
+    assert shown("ÀÉ ΟΔΟΣ ΣΑΣ. ЖУК", .Lowercase, .Normal) == "àé οδος σας. жук"
+    assert shown("it's a well-known 3rd “été” o'neil_x", .Capitalize, .Normal) == "It's A Well-Known 3rd “Été” O'neil_x"
+}
+
+test "white space collapses as each mode says" {
+    let text = "  a \t b \n  c\n\nd  "
+    assert shown(text, .None, .Normal) == "a b c d"
+    assert shown(text, .None, .NoWrap) == "a b c d"
+    assert shown(text, .None, .PreLine) == "a b/c//d"
+    assert shown(text, .None, .PreWrap) == "  a \t b /  c//d  "
+    assert shown(text, .None, .Pre) == "  a \t b /  c//d  "
+    // A `<br>`, and Japanese broken over two lines of source.
+    assert shown("a \u{2028} b", .None, .Normal) == "a/b"
+    assert shown("日本\n  語", .None, .Normal) == "日本語"
+    assert shown("한국\n어", .None, .Normal) == "한국 어"
+
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        // Also across elements: the first space stays.
+        let spans = [Span { start: 0, end: 6, style: style(20.0), node: 1 }, Span { start: 6, end: 9, style: style(20.0), node: 2 }]
+        let l = Paragraph.new(f, lists(), std.bytes.of_str("Hello  d "), spans, options(style(20.0))).lines(500.0)
+        assert near(l.runs[0].width, 53.828) && near(l.size.w, 66.074)
+        let empty = plain(f, " \n ", options(style(20.0))).lines(500.0)
+        assert empty.size == base.Size { w: 0.0, h: 0.0 } && empty.runs.len() == 0
+        // The last newline ends a line, it doesn't start one.
+        let pre = options(style(20.0))
+        pre.white_space = .Pre
+        let one = plain(f, "d", pre).lines(500.0).size.h
+        assert plain(f, "d\n", pre).lines(500.0).size.h == one
+        assert plain(f, "d\n\nd", pre).lines(0.0).size.h == 3.0 * one
+        // Eight spaces of 5.625 to a tab stop.
+        assert near(plain(f, "d\td", pre).lines(500.0).size.w, 45.0 + 12.246)
+    }
+}
+
+test "where lines can break" {
+    assert pieces("a b-c x-1 -5 1-2", .Normal) == "a |b-|c |x-|1 |-5 |1-|2"
+    assert pieces("a – b—c 1–2", .Normal) == "a |– |b|—|c |1–|2"
+    assert pieces("a\u{a0}b c\u{2060}d e\u{2011}f", .Normal) == "a\u{a0}b |c\u{2060}d |e\u{2011}f"
+    assert pieces("a\u{200b}b soft\u{ad}er", .Normal) == "a\u{200b}|b |soft\u{ad}|er"
+    assert pieces("(foo) \"bar\", and/or a.b", .Normal) == "(foo) |\"bar\", |and/or |a.b"
+    assert pieces("「東京」、大阪。", .Normal) == "「東|京」、|大|阪。"
+    assert pieces("ちょっとコーヒー", .Normal) == "ちょっ|と|コー|ヒー"
+    assert pieces("한국어 abc漢字", .Normal) == "한|국|어 |abc|漢|字"
+    // Marks and joined emoji are one character.
+    assert pieces("か\u{3099}き 👩\u{200d}👧👍🏽", .Normal) == "か\u{3099}|き |👩\u{200d}👧|👍🏽"
+    assert pieces("abc d", .Anywhere) == "abc |d"
+    assert pieces("abc d\u{a0}e, f", .All) == "a|b|c |d\u{a0}e, |f"
+}
+
+test "a word that doesn't fit is split only when asked" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let normal = plain(f, "a waffle", options(style(20.0)))
+        assert rows(normal.lines(30.0)).len() == 2
+        let any = plain(f, "a waffle", Options { word_break: .Anywhere, ..options(style(20.0)) })
+        assert any.min_width < 20.0
+        let l = any.lines(30.0)
+        // The word starts on its own line first.
+        assert rows(l)[0].0 == 1 && rows(l).len() >= 3 && l.size.w <= 30.0
+        let count: u64 = 0
+        for r in rows(l) { count += r.0 }
+        assert count == 7
+    }
+}
+
+test "a soft hyphen shows only where the line ends" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let p = plain(f, "waf\u{ad}fle", options(style(20.0)))
+        assert rows(p.lines(200.0)) .len() == 1 && rows(p.lines(200.0))[0].0 == 6
+        let l = p.lines(p.min_width)
+        assert rows(l).len() == 2 && rows(l)[0].0 == 4
+        // Inter's file has no U+2010.
+        assert l.runs[0].glyphs[3].glyph == f.faces[0].font.glyph('-')
+        let end = l.runs[0].glyphs[3].x
+        assert near(l.runs[0].width, end + 9.199)
+    }
+}
+
+test "lines are as high as CSS makes them" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        // Inter at 16: ascent 15.5 and descent 3.86, rounded to 16 and 4 (hhea 1984 and -494 of 2048).
+        let normal = plain(f, FOX, options(style(16.0)))
+        assert normal.lines(400.0).baseline == 16.0 && normal.measure(400.0).h == 20.0
+        let set = plain(f, FOX, options(base.TextStyle { line_height: 27.0, ..style(16.0) }))
+        // Half the leading of 7 rounded down goes above.
+        assert set.lines(400.0).baseline == 19.0 && set.measure(400.0).h == 27.0 && set.measure(200.0).h == 54.0
+        // A line shorter than its text.
+        assert plain(f, FOX, options(base.TextStyle { line_height: 10.0, ..style(16.0) })).lines(400.0).baseline == 11.0
+
+        // The strut holds up a line of smaller text: above 19 against 11, below 8 against 3.
+        let small = [Span { start: 0, end: 3, style: base.TextStyle { line_height: 14.0, ..style(10.0) }, node: 1 }]
+        let l = Paragraph.new(f, lists(), std.bytes.of_str("dog"), small, options(base.TextStyle { line_height: 27.0, ..style(16.0) })).lines(400.0)
+        assert l.baseline == 19.0 && l.size.h == 27.0
+        // And a larger word only raises its own line.
+        let mixed = [Span { start: 0, end: 4, style: style(16.0), node: 1 }, Span { start: 4, end: 7, style: style(32.0), node: 2 }]
+        let two = Paragraph.new(f, lists(), std.bytes.of_str("dog dog"), mixed, options(style(16.0))).lines(60.0)
+        assert two.size.h == 20.0 + 39.0 && two.runs[1].baseline == 20.0 + 31.0
+    }
+}
+
+test "alignment" {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        for (align, left) in [(base.TextAlign.Start, 0.0f32), (.Left, 0.0), (.Center, 80.09), (.Right, 160.18), (.End, 160.18)] {
+            let p = plain(f, FOX, Options { align, ..options(style(16.0)) })
+            assert near(p.lines(500.0).runs[0].x, left)
+            assert near(p.lines(500.0).size.w, 339.82)
+            // Too long a line, and no width to align in.
+            assert plain(f, FOX, Options { align, white_space: .NoWrap, ..options(style(16.0)) }).lines(100.0).runs[0].x == 0.0
+            assert p.lines(std.f32.INFINITY).runs[0].x == 0.0
+        }
+    }
+}
+
+test "nothing traps" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let f = fonts()?
+        let none = Fonts.new()
+        let state = seed * 2_654_435_761 + 88_172_645_463_325_252
+        let words = ["a", " ", "\n", "\t", "\u{ad}", "\u{200b}", "\u{200d}", "\u{301}", "漢", "。", "👍", "\u{2028}", "-", "Σ", "ß", "\u{3000}", "\u{202f}", "Ł", "."]
+        let modes: [base.WhiteSpace; 5] = [.Normal, .NoWrap, .Pre, .PreWrap, .PreLine]
+        let breaks: [base.WordBreak; 3] = [.Normal, .Anywhere, .All]
+        let cases: [base.TextTransform; 4] = [.None, .Uppercase, .Lowercase, .Capitalize]
+        let odd = [0.0f32, 16.0, -5.0, 1.0e30, std.f32.NAN, std.f32.INFINITY, 0.3, -1.0]
+        for _ in 0..60 {
+            let next: [u64; 24] = [0; 24]
+            for i in 0..24 {
+                state ^= state << 13
+                state ^= state >> 7
+                state ^= state << 17
+                next[i] = state >> 8
+            }
+            let text: Vec<u8> = []
+            for i in 0..16 {
+                text.push_bytes(std.bytes.of_str(words[next[i] % words.len()]))
+                if (next[i] >> 10) % 5 == 0 { text.push(128 + ((next[i] >> 20) % 128).to_u8()) }
+            }
+            let s = base.TextStyle {
+                families: (next[16] % 5).to_u32(), size: odd[next[17] % 8], weight: odd[next[18] % 8], italic: next[16] % 2 == 0,
+                letter_spacing: odd[next[19] % 8], line_height: odd[next[20] % 8], transform: cases[next[21] % 4],
+            }
+            // Spans that split characters, overlap or lie outside.
+            let mid = (next[22] % 40).to_u32()
+            let spans = [Span { start: 0, end: mid, style: s, node: 0 }, Span { start: mid, end: 1000, style: style(12.0), node: 1 }, Span { start: 9, end: 2, style: s, node: 2 }]
+            let o = Options { white_space: modes[next[23] % 5], word_break: breaks[next[23] / 5 % 3], align: .Center, ellipsis: next[23] / 15 % 2 == 0, clamp: (next[23] / 30 % 3).to_u32(), strut: s }
+            for p in [Paragraph.new(f, lists(), text, spans, o), Paragraph.new(none, [], text, spans, o)] {
+                for width in odd { assert p.lines(width).size.h == p.measure(width).h }
+                assert p.lines(std.f32.INFINITY).runs.len() < 100
+            }
+            assert f.missing(text).len() <= 32 && needs_bidi(text) == needs_bidi(std.bytes.of_str(std.text.from_utf8_lossy(text)))
+        }
+    }
+}
+
+test "right-to-left text is recognized" {
+    assert needs_bidi(std.bytes.of_str("abc שלום")) && needs_bidi(std.bytes.of_str("سلام")) && needs_bidi(std.bytes.of_str("a\u{202e}b"))
+    assert !needs_bidi(std.bytes.of_str("Ünï 漢字 👍\u{feff}\u{fe0f}"))
+}

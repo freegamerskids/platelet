@@ -1,0 +1,173 @@
+/// Paragraphs: which font draws what, where lines break, and where each glyph goes.
+namespace text
+
+/// The registered fonts. Files of one family with different characters or weights are one family.
+pub struct Fonts { pub faces: Vec<Face> }
+
+pub struct Face { pub family: str, pub font: font.Font }
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: [] } }
+
+/// Adds a font under `family`, or under the name in the file if it is empty.
+pub fn Fonts.add(mut f: Fonts, family: str, move font: font.Font) {
+    let name = if family.len() == 0 { font.family() } else { family.clone() }
+    f.faces.push(Face { family: move name, font: move font })
+}
+
+/// The face that draws `ch`: the first of `families` that has it, then any registered face that
+/// does. Generic names such as `sans-serif` match nothing. `.None` if no font has it.
+pub fn Fonts.face_for(f: Fonts, families: [str], weight: f32, italic: bool, ch: u32) -> Option<u32> {
+    let found = Chain.new(f, families, 0, clean(weight, 1.0, 1000.0), italic).find(f, ch)
+    if found == NONE { .None } else { .Some(found) }
+}
+
+/// One piece of a paragraph with one style. `node` is handed back in [[Run]].
+@derive(Copy)
+pub struct Span { pub start: u32, pub end: u32, pub style: base.TextStyle, pub node: u32 }
+
+@derive(Copy, Eq)
+pub struct Options {
+    pub white_space: base.WhiteSpace
+    pub word_break: base.WordBreak
+    pub align: base.TextAlign
+    /// End a line that overflows with "…".
+    pub ellipsis: bool
+    /// Most lines to show, the last ending in "…" if there is more; 0 for no limit.
+    pub clamp: u32
+    /// The block's own style: its strut sets the least height of each line.
+    pub strut: base.TextStyle
+}
+
+/// Glyphs with one face and style on one line, in pixels from the paragraph's top left corner.
+pub struct Run { pub face: u32, pub node: u32, pub size: f32, pub weight: f32, pub x: f32, pub baseline: f32, pub width: f32, pub glyphs: Vec<Placed> }
+
+/// `x` is from the run's start, `y` down from its baseline.
+@derive(Copy, Show)
+pub struct Placed { pub glyph: u32, pub x: f32, pub y: f32 }
+
+/// A paragraph that is shaped and measured, and can be broken at any width.
+pub struct Paragraph {
+    /// Width of the longest unbreakable piece, and of everything on one line.
+    pub min_width: f32
+    pub max_width: f32
+    /// Where each character starts if everything were on one line and tabs had no width; one more
+    /// for the end. `f64` so that long texts keep their precision.
+    priv pos: Vec<f64>
+    /// [[START]] and others, per character.
+    priv flags: Vec<u8>
+    priv tabs: Vec<u32>
+    priv glyphs: Vec<Shaped>
+    priv items: Vec<Item>
+    priv pieces: Vec<Piece>
+    priv tails: Vec<Tail>
+    priv strut: Extent
+    priv wraps: bool
+    /// Spaces at the end of a line take no width.
+    priv hangs: bool
+    priv anywhere: bool
+    priv ellipsis: bool
+    priv clamp: u32
+    priv align: base.TextAlign
+}
+
+pub struct Lines { pub size: base.Size, pub runs: Vec<Run>,
+    /// Of the first line.
+    pub baseline: f32 }
+
+/// `text` is UTF-8, `spans` cover it in order. `families` are the sheet's lists that
+/// [[base.TextStyle.families]] indexes. Collapses white space, transforms case and shapes.
+/// U+2028 is a `<br>`: it ends the line whatever `white_space` is.
+pub fn Paragraph.new(fonts: Fonts, families: [Vec<str>], text: [u8], spans: [Span], options: Options) -> Paragraph {
+    let source = Source.new(text, spans, options.white_space)
+    let book = Book { chains: [], instances: [], looks: [] }
+    let strut = book.look(fonts, families, options.strut)
+    let p = Paragraph {
+        min_width: 0.0, max_width: 0.0,
+        pos: [], flags: clusters(source.chars), tabs: [], glyphs: Vec.with_capacity(source.chars.len()),
+        items: [], pieces: [], tails: [],
+        strut: book.looks[strut].extent,
+        wraps: options.white_space is .Normal | .PreWrap | .PreLine,
+        hangs: !(options.white_space is .Pre),
+        anywhere: options.word_break is .Anywhere,
+        ellipsis: options.ellipsis, clamp: options.clamp, align: options.align,
+    }
+    p.itemize(source, spans, fonts, families, mut book)
+    p.shape(source.chars, fonts, book)
+    p.cut(source.chars, options.word_break is .All)
+    p.add_tails(source.chars, fonts, mut book)
+    p.set_widths()
+    p
+}
+
+/// Size when broken at `width`, without making runs.
+pub fn Paragraph.measure(p: Paragraph, width: f32) -> base.Size {
+    let size = base.Size { w: 0.0, h: 0.0 }
+    let walk = Walk.new()
+    let limit = limit_of(width)
+    while p.step(mut walk, limit) is .Some(line) {
+        size.w = std.f32.max(size.w, line.width.to_f32())
+        size.h += line.above + line.below
+    }
+    size
+}
+
+/// Breaks at `width` and aligns the lines in it.
+pub fn Paragraph.lines(p: Paragraph, width: f32) -> Lines {
+    let out = Lines { size: base.Size { w: 0.0, h: 0.0 }, runs: [], baseline: 0.0 }
+    let walk = Walk.new()
+    let limit = limit_of(width)
+    let room = if std.f32.is_finite(width) { width } else { p.measure(width).w }
+    let glyph: u64 = 0
+    let tab: u64 = 0
+    while p.step(mut walk, limit) is .Some(line) {
+        let w = line.width.to_f32()
+        let baseline = out.size.h + line.above
+        if walk.count == 1 { out.baseline = baseline }
+        // A line that is too long starts at the left whatever the alignment, as in CSS.
+        let free = std.f32.max(room - w, 0.0)
+        let left = match p.align {
+            .Start => 0.0,
+            .Left => 0.0,
+            .Center => free / 2.0,
+            .End => free,
+            .Right => free,
+        }
+        p.place(line, left, baseline, mut glyph, mut tab, mut out.runs)
+        out.size.w = std.f32.max(out.size.w, w)
+        out.size.h += line.above + line.below
+    }
+    out
+}
+
+/// Characters no registered font has, once each. The host can fetch fonts for them and try again.
+pub fn Fonts.missing(f: Fonts, text: [u8]) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled(128, false)
+    let decoded = std.text.from_utf8_lossy(text)
+    for char in decoded.chars() {
+        let c: u32 = char
+        if c < 128 {
+            if seen[c] { continue }
+            seen[c] = true
+        }
+        if c == ' ' || is_control(c) || is_ignorable(c) || is_wide_space(c) { continue }
+        chars.push(c)
+    }
+    chars.sort_unstable()
+    chars.dedup()
+    let out: Vec<u32> = []
+    for c in chars {
+        let found = for face in f.faces {
+            if face.font.glyph(c) != 0 { break true }
+        } else { false }
+        if !found { out.push(c) }
+    }
+    out
+}
+
+/// `v` between `lo` and `hi`; `lo` if it isn't a number.
+priv fn clean(v: f32, lo: f32, hi: f32) -> f32 { if v >= lo { std.f32.min(v, hi) } else { lo } }
+
+/// Widths that come out of adding up the same text can differ by rounding, so lines may be
+/// slightly wider than asked.
+priv fn limit_of(width: f32) -> f64 { clean(width, 0.0, std.f32.INFINITY).to_f64() + 0.01 }

@@ -1,0 +1,7 @@
+/// Decodes and resizes JPEG, PNG, WebP and GIF.
+Package {
+    name: "picture"
+    src: "."
+    caps: []
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+}

@@ -1,0 +1,63 @@
+/// Output sizes, limits and the failures shared by every format.
+namespace picture
+
+/// Why an input was refused. 
+@derive(Copy, Eq, Show)
+pub enum Fault { Unsupported, TooLarge, DecodeFailed }
+
+/// Largest decoded still, 50 MB of RGBA; covers 12-megapixel cameras (4032 x 3024, 4080 x 3060).
+/// Larger baseline JPEGs and PNGs are shrunk while decoding. WebP, interlaced PNG and progressive
+/// JPEG need the whole image in memory, so larger ones are refused.
+pub const MAX_DECODE_PIXELS: u64 = 12_500_000
+/// Largest animation canvas; its first frame is composited whole.
+pub const MAX_ANIMATION_CANVAS_PIXELS: u64 = 4_000_000
+pub const MAX_FRAMES: u32 = 1_000
+
+/// Intermediate is decoded to at least this multiple of the target so the final Lanczos pass,
+/// not the coarse shrink-on-load, sets the output quality.
+priv const OVERSAMPLE: f64 = 1.4
+
+@derive(Copy, Eq, Show)
+pub struct Size { w: u32, h: u32 }
+
+pub fn Size.pixels(s: Size) -> u64 { s.w.to_u64() * s.h.to_u64() }
+pub fn Size.flipped(s: Size) -> Size { Size { w: s.h, h: s.w } }
+
+/// RGBA8 pixels, rows top to bottom. `opaque` means every alpha byte is known to be 255.
+pub struct Raster { size: Size, pixels: Vec<u8>, opaque: bool }
+
+pub fn Raster.empty() -> Raster { Raster { size: Size { w: 0, h: 0 }, pixels: [], opaque: false } }
+
+pub fn fault_of(e: image.Error) -> Fault {
+    match e {
+        .PixelLimit { .. } => .TooLarge,
+        .Malformed => .DecodeFailed,
+        .Unsupported => .DecodeFailed,
+    }
+}
+
+priv fn side(v: f64) -> u32 { std.num.max<u32>(v.round().to_u32(), 1) }
+
+/// Output size inside `limit`, never larger than the source. With `crop` the output has the
+/// limit's aspect ratio (the source is center-cropped to it).
+pub fn output_size(src: Size, limit: Size, crop: bool) -> Size {
+    let sw = src.w.to_f64()
+    let sh = src.h.to_f64()
+    let bw = limit.w.to_f64()
+    let bh = limit.h.to_f64()
+    if crop {
+        let scale = std.f64.max(bw / sw, bh / sh)
+        if scale <= 1.0 { return limit }
+        return Size { w: side(bw / scale), h: side(bh / scale) }
+    }
+    let scale = std.f64.min(std.f64.min(bw / sw, bh / sh), 1.0)
+    Size { w: side(sw * scale), h: side(sh * scale) }
+}
+
+/// Smallest intermediate (in the image's own orientation) that still covers the target at
+/// [[OVERSAMPLE]]x, never larger than the source.
+pub fn wanted_size(src: Size, target: Size) -> Size {
+    let scale = std.f64.max(target.w.to_f64() / src.w.to_f64(), target.h.to_f64() / src.h.to_f64()) * OVERSAMPLE
+    if scale >= 1.0 { return src }
+    Size { w: (src.w.to_f64() * scale).ceil().to_u32(), h: (src.h.to_f64() * scale).ceil().to_u32() }
+}

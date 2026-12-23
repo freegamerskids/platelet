@@ -1,0 +1,154 @@
+/// One font file, read into plain tables.
+namespace font
+
+@derive(Copy, Eq, Show)
+pub enum Error { Malformed, Unsupported }
+
+/// In font units, for one weight. `descent` is negative below the baseline, as in the file.
+@derive(Copy, Show)
+pub struct Metrics { pub units_per_em: f32, pub ascent: f32, pub descent: f32, pub line_gap: f32, pub underline_position: f32, pub underline_thickness: f32 }
+
+/// Normalized variation coordinates of a weight (after `avar`), one per axis.
+pub struct Coords { pub values: Vec<f32> }
+
+/// A shaped glyph in font units. `cluster` is the index into the shaped text it came from; a
+/// ligature takes its first character's.
+@derive(Copy, Eq, Show)
+pub struct Glyph { pub id: u32, pub cluster: u32, pub advance: f32, pub dx: f32, pub dy: f32 }
+
+pub struct Font {
+    /// The sfnt file; a WOFF2 is unpacked into one.
+    pub data: Vec<u8>
+    // Where the tables read per glyph are, so that nothing searches the directory again.
+    priv glyf: Table
+    priv loca: Table
+    priv hmtx: Table
+    priv gvar: Table
+    priv hvar: Table
+    /// The chosen `cmap` subtable, up to the end of the table: some fonts have a wrong length in it.
+    priv cmap: Table
+    priv cmap_kind: CmapKind
+    priv long_loca: bool
+    priv units_per_em: f32
+    priv glyph_count: u32
+    /// Glyphs with an advance of their own in `hmtx`; later ones share the last.
+    priv advance_count: u32
+    priv axes: Axes
+}
+
+priv const NO_TABLE: Table = Table { start: 0, end: 0 }
+
+/// Reads a TTF, OTF with `glyf` outlines, or WOFF2.
+pub fn Font.open(data: [u8]) -> Font fails { Error } {
+    let kind = u32_at(data, 0)
+    if kind == 0x774f_4632 { return open_sfnt(woff2_to_sfnt(data)?)? }
+    let sfnt: Vec<u8> = Vec.with_capacity_u8(data.len())
+    sfnt.push_bytes(data)
+    open_sfnt(move sfnt)?
+}
+
+priv fn open_sfnt(move data: Vec<u8>) -> Font fails { Error } {
+    let d = data.view_of()
+    let kind = u32_at(d, 0)
+    // `OTTO` has CFF outlines, `ttcf` is a collection, `wOFF` is compressed with zlib.
+    if kind == 0x4f54_544f || kind == 0x7474_6366 || kind == 0x774f_4646 { fail Error.Unsupported }
+    // 1.0, or Apple's `true`.
+    if kind != 0x0001_0000 && kind != 0x7472_7565 { fail Error.Malformed }
+    let count = u16_at(d, 4).to_u64()
+    if count == 0 || 12 + count * 16 > d.len() { fail Error.Malformed }
+    for i in 0..count {
+        let start = u32_at(d, 12 + i * 16 + 8).to_u64()
+        let len = u32_at(d, 12 + i * 16 + 12).to_u64()
+        if start > d.len() || len > d.len() - start { fail Error.Malformed }
+    }
+    let f = Font {
+        data: move data, glyf: NO_TABLE, loca: NO_TABLE, hmtx: NO_TABLE, gvar: NO_TABLE, hvar: NO_TABLE,
+        cmap: NO_TABLE, cmap_kind: .Empty, long_loca: false, units_per_em: 1000.0, glyph_count: 0, advance_count: 0,
+        axes: NO_AXES,
+    }
+    f.glyf = table_range(f, b"glyf")
+    f.loca = table_range(f, b"loca")
+    f.hmtx = table_range(f, b"hmtx")
+    if f.loca == NO_TABLE { fail Error.Unsupported }
+    let head = f.table(b"head")
+    let hhea = f.table(b"hhea")
+    let maxp = f.table(b"maxp")
+    let hmtx_len = f.hmtx.end - f.hmtx.start
+    let em = u16_at(head, 18)
+    let long_loca = u16_at(head, 50) != 0
+    let glyphs = u16_at(maxp, 4)
+    let advances = std.num.min<u64>(u16_at(hhea, 34).to_u64(), hmtx_len / 4)
+    if em == 0 || glyphs == 0 || head.len() < 54 || advances == 0 { fail Error.Malformed }
+    let (cmap, cmap_kind) = pick_cmap(f)
+    let axes = read_axes(f.table(b"fvar"))
+    f.units_per_em = em.to_f32()
+    f.long_loca = long_loca
+    f.glyph_count = glyphs
+    f.advance_count = advances.to_u32()
+    f.cmap = cmap
+    f.cmap_kind = cmap_kind
+    f.axes = axes
+    f.gvar = table_range(f, b"gvar")
+    f.hvar = table_range(f, b"HVAR")
+    f
+}
+
+priv fn table_range(f: Font, tag: [u8]) -> Table {
+    let d = f.data.view_of()
+    for i in 0..u16_at(d, 4).to_u64() {
+        let at = 12 + i * 16
+        if at + 16 > d.len() { break }
+        if d[at..at + 4].eq(tag) {
+            let start = u32_at(d, at + 8).to_u64()
+            let len = u32_at(d, at + 12).to_u64()
+            if len == 0 || start > d.len() || len > d.len() - start { return NO_TABLE }
+            return Table { start, end: start + len }
+        }
+    }
+    NO_TABLE
+}
+
+/// The bytes of a range found by [[open_sfnt]].
+@inline
+priv fn bytes_of(f: Font, t: Table) -> [u8] { f.data.view_of()[t.start..t.end] }
+
+/// The family name in the file, and the weight range it covers (equal for a static font).
+pub fn Font.family(f: Font) -> str { read_family(f.table(b"name")) }
+
+pub fn Font.weights(f: Font) -> (f32, f32) {
+    if f.axes.has_weight { return (f.axes.min, f.axes.max) }
+    let class = u16_at(f.table(b"OS/2"), 4)
+    let weight = if class == 0 { 400.0 } else { std.num.min<u32>(class, 1000).to_f32() }
+    (weight, weight)
+}
+
+pub fn Font.is_italic(f: Font) -> bool {
+    // Italic or oblique; without `OS/2`, the Mac style.
+    let os2 = f.table(b"OS/2")
+    if os2.len() >= 64 { return u16_at(os2, 62) & 0x201 != 0 }
+    u16_at(f.table(b"head"), 44) & 2 != 0
+}
+
+/// The glyph for a character; 0 if the font has none.
+pub fn Font.glyph(f: Font, ch: u32) -> u32 {
+    let map = bytes_of(f, f.cmap)
+    let id = match f.cmap_kind {
+        .Empty => 0u32,
+        .Groups => cmap_groups(map, ch),
+        .Segments => cmap_segments(map, ch),
+        .Symbol => {
+            // Symbol fonts put their characters in the private use area.
+            let own = cmap_segments(map, ch)
+            if own == 0 && ch <= 0xff { cmap_segments(map, 0xf000 + ch) } else { own }
+        }
+    }
+    if id < f.glyph_count { id } else { 0 }
+}
+
+pub fn Font.advance(f: Font, glyph: u32, at: view Coords) -> f32 {
+    if glyph >= f.glyph_count { return 0.0 }
+    let row = std.num.min<u32>(glyph, f.advance_count - 1).to_u64()
+    let base = u16_at(f.data.view_of(), f.hmtx.start + row * 4).to_f32()
+    if at.is_default() { return base }
+    std.f32.max(base + advance_delta(f, glyph, at), 0.0)
+}

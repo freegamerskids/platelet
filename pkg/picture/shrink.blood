@@ -1,0 +1,694 @@
+/// Baseline JPEG straight to 1/8, 1/4 or 1/2 size. `image` has scaled decoding too, but renders
+/// it a pixel at a time and keeps every component at the largest size its sampling allows; this
+/// scales all components alike and drops the coefficients the smaller IDCT has no use for.
+namespace picture
+
+/// Bits looked up at once. Longer codes are rare and walk [[Huffman.limit]].
+priv const LOOK: u32 = 11
+
+// Entry: bits 0..5 are the bits to drop (code plus value), 8..14 how far the coefficient index
+// moves, 16.. the signed value. EXTRA: the value's bits are past the lookup and 16.. is its size.
+// LONG: the code itself is.
+priv const EXTRA: u32 = 0x40
+priv const LONG: u32 = 0x80
+
+priv struct Huffman {
+    defined: bool
+    fast: [u32; 2048]
+    /// Per length, the first code past that length's codes, aligned to 16 bits.
+    limit: [u32; 18]
+    /// Per length, what to add to a code for its index in `symbols`.
+    offset: [i32; 17]
+    symbols: [u8; 256]
+}
+
+@derive(Copy)
+priv struct Component { id: u8, h: u32, v: u32, table: u8, dc: u8, ac: u8 }
+
+/// A baseline frame this file can decode, positioned at its entropy-coded data.
+priv struct Baseline {
+    size: Size
+    components: Vec<Component>
+    quant: Vec<[i32; 64]>
+    dc: Vec<Huffman>
+    ac: Vec<Huffman>
+    restart: u32
+    at: u64
+}
+
+/// Coefficient order: zigzag index to row and column.
+priv const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv fn Huffman.empty() -> Huffman {
+    Huffman { defined: false, fast: [0; 2048], limit: [0; 18], offset: [0; 17], symbols: [0; 256] }
+}
+
+/// The table entry of `symbol`, whose code of `len` bits ends just before `rest` more known bits
+/// of the stream in the low end of `bits`.
+@overflow(wrap)
+priv fn huffman_entry(symbol: u8, len: u32, is_dc: bool, bits: u32, rest: u32) -> u32 {
+    let size = (symbol & 15).to_u32()
+    let run = (symbol >> 4).to_u32()
+    let step = if is_dc { 1 } else if size != 0 { run + 1 } else if run == 15 { 16 } else { 64 }
+    let head = (len + size) | (step << 8)
+    if size == 0 { return head }
+    if size > rest { return head | EXTRA | (size << 16) }
+    let raw = (bits >> (rest - size)) & ((1u32 << size) - 1)
+    head | (extend(raw, size) << 16).to_u32()
+}
+
+/// A JPEG value from its `size` raw bits: those without the top bit are negative.
+@overflow(wrap) @inline(always)
+priv fn extend(raw: u32, size: u32) -> i32 {
+    let v = raw.to_i32()
+    if raw >> (size - 1) == 0 { v - ((1i32 << size.to_i32()) - 1) } else { v }
+}
+
+/// Reads one DHT table. `.None` when it's malformed.
+@overflow(wrap)
+priv fn huffman_table(body: [u8], mut at: u64, is_dc: bool) -> Option<Huffman> {
+    if at + 16 > body.len() { return .None }
+    let t = Huffman.empty()
+    let counts = body[at..at + 16]
+    at += 16
+    let total: u64 = 0
+    for c in counts { total += c.to_u64() }
+    if total > 256 || at + total > body.len() { return .None }
+    for i in 0..total { t.symbols[i] = body[at + i] }
+    at += total
+    let code: u32 = 0
+    let index: u32 = 0
+    for len in 1..17u32 {
+        let count = counts[len - 1].to_u32()
+        t.offset[len] = index.to_i32() - code.to_i32()
+        if code + count > 1u32 << len { return .None }
+        if len <= LOOK {
+            for _ in 0..count {
+                let rest = LOOK - len
+                for tail in 0..1u32 << rest { t.fast[(code << rest) | tail] = huffman_entry(t.symbols[index], len, is_dc, tail, rest) }
+                code += 1
+                index += 1
+            }
+        } else {
+            code += count
+            index += count
+        }
+        t.limit[len] = code << (16 - len)
+        code <<= 1
+    }
+    for prefix in t.limit[LOOK] >> (16 - LOOK)..2048u32 { t.fast[prefix] = LONG }
+    t.defined = true
+    .Some(t)
+}
+
+/// Parses up to the first scan. `.None` unless it is an 8-bit baseline scan of one gray or three
+/// YCbCr components with ordinary subsampling; the general decoder takes the rest.
+priv fn baseline_frame(data: [u8]) -> Option<Baseline> {
+    let f = Baseline {
+        size: Size { w: 0, h: 0 }, components: [], quant: Vec.filled(4, [0i32; 64]),
+        dc: [Huffman.empty(), Huffman.empty(), Huffman.empty(), Huffman.empty()],
+        ac: [Huffman.empty(), Huffman.empty(), Huffman.empty(), Huffman.empty()],
+        restart: 0, at: 0,
+    }
+    let jfif = false
+    let adobe: Option<u8> = .None
+    let at: u64 = 2
+    while true {
+        while at < data.len() && data[at] != 0xff { at += 1 }
+        while at < data.len() && data[at] == 0xff { at += 1 }
+        if at + 3 > data.len() { return .None }
+        let marker = data[at]
+        at += 1
+        if marker == 0 || marker == 1 || (marker >= 0xd0 && marker <= 0xd8) { continue }
+        let len = std.bytes.load_u16_be(data, at).to_u64()
+        if marker == 0xd9 || len < 2 || len > data.len() - at { return .None }
+        let body = data[at + 2..at + len]
+        at += len
+        match marker {
+            0xdb => {
+                let i: u64 = 0
+                while i < body.len() {
+                    let wide = body[i] >> 4 != 0
+                    let slot = body[i] & 15
+                    i += 1
+                    let bytes: u64 = if wide { 128 } else { 64 }
+                    if slot > 3 || i + bytes > body.len() { return .None }
+                    for k in 0..64u64 {
+                        f.quant[slot][k] = if wide { std.bytes.load_u16_be(body, i + k * 2).to_i32() } else { body[i + k].to_i32() }
+                    }
+                    i += bytes
+                }
+            },
+            0xc4 => {
+                let i: u64 = 0
+                while i < body.len() {
+                    let class = body[i] >> 4
+                    let slot = body[i] & 15
+                    i += 1
+                    if class > 1 || slot > 3 { return .None }
+                    let .Some(t) = huffman_table(body, mut i, class == 0) else { return .None }
+                    if class == 0 { f.dc[slot] = t } else { f.ac[slot] = t }
+                }
+            },
+            0xdd => {
+                if body.len() != 2 { return .None }
+                f.restart = std.bytes.load_u16_be(body, 0).to_u32()
+            },
+            0xe0 => { if body.len() >= 5 && body[0..5].eq(b"JFIF\x00") { jfif = true } },
+            0xee => { if body.len() >= 12 && body[0..5].eq(b"Adobe") { adobe = .Some(body[11]) } },
+            0xc0 | 0xc1 => {
+                if f.components.len() != 0 || body.len() < 6 || body[0] != 8 { return .None }
+                f.size = Size { w: std.bytes.load_u16_be(body, 3).to_u32(), h: std.bytes.load_u16_be(body, 1).to_u32() }
+                let count = body[5].to_u64()
+                if (count != 1 && count != 3) || body.len() != 6 + count * 3 || f.size.w == 0 || f.size.h == 0 { return .None }
+                for i in 0..count {
+                    let c = body[6 + i * 3..9 + i * 3]
+                    f.components.push(Component { id: c[0], h: (c[1] >> 4).to_u32(), v: (c[1] & 15).to_u32(), table: c[2], dc: 0, ac: 0 })
+                    if c[2] > 3 { return .None }
+                }
+            },
+            0xda => {
+                f.at = at
+                return if f.accept_scan(body, jfif, adobe) { .Some(f) } else { .None }
+            },
+            _ => { if marker >= 0xc2 && marker <= 0xcf { return .None } },
+        }
+    }
+    .None
+}
+
+/// Takes the scan header; true if the whole image is in this scan and [[shrink_baseline]] can
+/// decode it.
+priv fn Baseline.accept_scan(mut f: Baseline, body: [u8], jfif: bool, adobe: Option<u8>) -> bool {
+    let count = f.components.len()
+    if count == 0 || body.len() != 4 + count * 2 || body[0].to_u64() != count { return false }
+    for i in 0..count {
+        let tables = body[2 + i * 2]
+        if body[1 + i * 2] != f.components[i].id || tables >> 4 > 3 || tables & 15 > 3 { return false }
+        f.components[i].dc = tables >> 4
+        f.components[i].ac = tables & 15
+        if !f.dc[tables >> 4].defined || !f.ac[tables & 15].defined || f.quant[f.components[i].table][0] == 0 { return false }
+    }
+    if count == 1 {
+        // A lone component is stored block by block, whatever its sampling says.
+        f.components[0].h = 1
+        f.components[0].v = 1
+        return true
+    }
+    let y = f.components[0]
+    if y.h < 1 || y.h > 2 || y.v < 1 || y.v > 2 { return false }
+    for i in 1..3u64 {
+        if f.components[i].h != 1 || f.components[i].v != 1 { return false }
+    }
+    let ids = [f.components[0].id, f.components[1].id, f.components[2].id]
+    if ids[0] == 1 && ids[1] == 2 && ids[2] == 3 { return true }
+    if (ids[0] == 'R' && ids[1] == 'G') || (ids[0] == 1 && ids[1] == 34) || (ids[0] == 'r' && ids[1] == 'g') { return false }
+    jfif || !(adobe is .Some(t) && t != 1)
+}
+
+/// The entropy-coded bits, most significant first in `acc`.
+@derive(Copy)
+priv struct JpegBits {
+    at: u64
+    acc: u64
+    n: u64
+    /// Set at the first marker; `at` stays on it and zero bits follow.
+    marker: u8
+    /// Zero bits supplied after the end of the file.
+    missing: u64
+}
+
+/// Tops `acc` up to at least 56 bits.
+@overflow(wrap) @inline(always)
+priv fn JpegBits.refill(mut b: JpegBits, data: [u8]) {
+    if data.len() >= 8 && b.at <= data.len() - 8 {
+        let w = std.bytes.load_u64_le(data, b.at)
+        // No byte is 0xff.
+        if (~w - 0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080 == 0 {
+            b.acc |= w.swap_bytes() >> b.n
+            b.at += (63 - b.n) >> 3
+            b.n |= 56
+            return
+        }
+    }
+    b = b.refilled_slowly(data)
+}
+
+/// By value, so that the state's address isn't taken and it can stay in registers.
+@overflow(wrap) @inline(never)
+priv fn JpegBits.refilled_slowly(from: JpegBits, data: [u8]) -> JpegBits {
+    let b = from
+    // The fast path leaves bits of the next byte below the counted ones.
+    b.acc = if b.n == 0 { 0 } else { (b.acc >> (64 - b.n)) << (64 - b.n) }
+    while b.n <= 56 {
+        let byte: u64 = 0
+        if b.marker == 0 {
+            if b.at >= data.len() {
+                b.missing += 8
+            } else if data[b.at] != 0xff {
+                byte = data[b.at].to_u64()
+                b.at += 1
+            } else {
+                let next = b.at + 1
+                while next < data.len() && data[next] == 0xff { next += 1 }
+                if next >= data.len() {
+                    b.at = next
+                    b.missing += 8
+                } else if data[next] == 0 {
+                    byte = 0xff
+                    b.at = next + 1
+                } else {
+                    b.marker = data[next]
+                }
+            }
+        }
+        b.acc |= byte << (56 - b.n)
+        b.n += 8
+    }
+    b
+}
+
+/// Moves past the expected restart marker; false when another one, or none, is there.
+priv fn JpegBits.restart(mut b: JpegBits, data: [u8], expected: u8) -> bool {
+    b = b.refilled_slowly(data)
+    if b.marker != expected { return false }
+    while data[b.at] == 0xff { b.at += 1 }
+    b = JpegBits { at: b.at + 1, acc: 0, n: 0, marker: 0, missing: 0 }
+    true
+}
+
+/// The entry of a code longer than [[LOOK]] bits; 0 if there is no such code.
+@overflow(wrap) @inline(never)
+priv fn Huffman.long_entry(t: view Huffman, acc: u64, is_dc: bool) -> u32 {
+    let window = (acc >> 48).to_u32()
+    for len in LOOK + 1..17u32 {
+        if window < t.limit[len] {
+            let index = ((window >> (16 - len)).to_i32() + t.offset[len]).to_u32()
+            return huffman_entry(t.symbols[index & 255], len, is_dc, 0, 0)
+        }
+    }
+    0
+}
+
+/// What decoding a block at one scale needs to know.
+priv struct Shrink {
+    /// Where each coefficient goes in the 4x4 corner; 16 for one that is dropped, and past 63.
+    slot: [u8; 256]
+    /// The last coefficient that is kept.
+    last: u32
+    /// Per AC table, [[skip_table]] and [[pair_table]].
+    skip: Vec<[u32; 2048]>
+    pairs: Vec<[u64; 2048]>
+}
+
+priv const PAIR_END: u64 = 1u64 << 63
+/// An offset that leads to a dropped coefficient from any index.
+priv const NOWHERE: u64 = 128
+
+/// The one or two whole symbols at the start of a lookup: their values in bits 0..15 and 16..31,
+/// how far past the last coefficient each goes in 32..39 and 40..47, the index's whole move in
+/// 48..55 and the bits to drop in 56..61. PAIR_END if the block ends after them. 0 when the first
+/// doesn't fit.
+@overflow(wrap)
+priv fn pair_table(t: view Huffman) -> [u64; 2048] {
+    let out = [0u64; 2048]
+    for prefix in 0..2048u32 {
+        let first = t.fast[prefix]
+        let bits = first & 63
+        if first & (LONG | EXTRA) != 0 || bits > LOOK || bits == 0 { continue }
+        if (first >> 8) & 127 == 64 {
+            out[prefix] = PAIR_END | (NOWHERE << 32) | (NOWHERE << 40) | (bits.to_u64() << 56)
+            continue
+        }
+        let step = ((first >> 8) & 127).to_u64()
+        let one = (first >> 16).to_u64() | (step << 32)
+        let second = t.fast[(prefix << bits) & 2047]
+        let both = bits + (second & 63)
+        out[prefix] = if second & (LONG | EXTRA) != 0 || both > LOOK || second & 63 == 0 {
+            one | (NOWHERE << 40) | (step << 48) | (bits.to_u64() << 56)
+        } else if (second >> 8) & 127 == 64 {
+            PAIR_END | one | (NOWHERE << 40) | (step << 48) | (both.to_u64() << 56)
+        } else {
+            let far = step + ((second >> 8) & 127).to_u64()
+            one | ((second >> 16).to_u64() << 16) | (far << 40) | (far << 48) | (both.to_u64() << 56)
+        }
+    }
+    out
+}
+
+/// What the symbols that fit one lookup take together, for the coefficients that are dropped:
+/// bits in 0..5, coefficients in 8..14, and whether the block ends there in 16. 0 when not even
+/// one fits.
+@overflow(wrap)
+priv fn skip_table(t: view Huffman) -> [u32; 2048] {
+    let out = [0u32; 2048]
+    for prefix in 0..2048u32 {
+        let bits: u32 = 0
+        let steps: u32 = 0
+        let ended: u32 = 0
+        while bits < LOOK && ended == 0 {
+            let e = t.fast[(prefix << bits) & 2047]
+            if e & LONG != 0 { break }
+            let len = e & 63
+            // A last value may run past the lookup, its code may not.
+            let known = if e & EXTRA != 0 { len - (e >> 16) } else { len }
+            let step = (e >> 8) & 127
+            if bits + known > LOOK || (step < 64 && steps + step > 63) { break }
+            bits += len
+            if step == 64 { ended = 1 } else { steps += step }
+        }
+        out[prefix] = bits | (steps << 8) | (ended << 16)
+    }
+    out
+}
+
+priv fn Shrink.new(scale: u32, f: view Baseline) -> Shrink {
+    let s = Shrink { slot: [16; 256], last: 0, skip: Vec.filled(4, [0u32; 2048]), pairs: Vec.filled(4, [0u64; 2048]) }
+    for i in 0..4u8 {
+        let used = false
+        for c in f.components { if c.ac == i { used = true } }
+        if used {
+            s.skip[i] = skip_table(f.ac[i])
+            if scale > 1 { s.pairs[i] = pair_table(f.ac[i]) }
+        }
+    }
+    for k in 1..64u32 {
+        let row = (ZIGZAG[k] >> 3).to_u32()
+        let column = (ZIGZAG[k] & 7).to_u32()
+        if row < scale && column < scale {
+            s.slot[k] = (row * 4 + column).to_u8()
+            s.last = k
+        }
+    }
+    s
+}
+
+/// Reads one symbol's entry and drops its bits; returns the entry with its value resolved.
+@overflow(wrap) @inline(always)
+priv fn JpegBits.symbol(mut b: JpegBits, data: [u8], t: view Huffman, is_dc: bool) -> (u32, i32) {
+    if b.n < 32 { b.refill(data) }
+    let e = t.fast[b.acc >> 53]
+    if e & LONG != 0 { e = t.long_entry(b.acc, is_dc) }
+    let drop = (e & 63).to_u64()
+    let value = e.to_i32() >> 16
+    if e & EXTRA != 0 {
+        let size = value.to_u32()
+        value = extend(((b.acc << (drop - size.to_u64())) >> (64 - size.to_u64())).to_u32(), size)
+    }
+    b.acc <<= drop
+    b.n -= drop
+    (e, value)
+}
+
+/// Reads one block into `c`, dequantized; `c` must be zero past the DC. Returns 0 for a bad
+/// code, 1 if only the DC is set, 2 otherwise.
+@overflow(wrap) @inline(always)
+priv fn JpegBits.block(mut b: JpegBits, data: [u8], dc: view Huffman, ac: view Huffman, quant: view [i32; 64], s: view Shrink, skip: view [u32; 2048], pairs: view [u64; 2048], mut pred: i32, mut c: [i32; 32]) -> u32 {
+    let (first, diff) = b.symbol(data, dc, true)
+    if first & 63 == 0 || first & 63 > 27 { return 0 }
+    pred = (pred + diff).to_i16().to_i32()
+    c[0] = pred * quant[0]
+    let k: u32 = 0
+    let kind: u32 = 1
+    // Kept coefficients end by index 24 and a pair moves at most 32, so it can't reach past 63.
+    while k < s.last {
+        if b.n < 32 { b.refill(data) }
+        let p = pairs[b.acc >> 53]
+        if p != 0 {
+            let bits = (p >> 56) & 63
+            b.acc <<= bits
+            b.n -= bits
+            let i = k + ((p >> 32) & 255).to_u32()
+            let j = k + ((p >> 40) & 255).to_u32()
+            c[s.slot[i & 255] & 31] = (p & 0xffff).to_u16().to_i16().to_i32() * quant[i & 63]
+            c[s.slot[j & 255] & 31] = ((p >> 16) & 0xffff).to_u16().to_i16().to_i32() * quant[j & 63]
+            k += ((p >> 48) & 255).to_u32()
+            if k > 0 { kind = 2 }
+            if p & PAIR_END != 0 { return kind }
+            continue
+        }
+        let (e, value) = b.symbol(data, ac, false)
+        if e & 63 == 0 { return 0 }
+        k += (e >> 8) & 127
+        if k > 63 { return kind }
+        let slot = s.slot[k & 63].to_u32()
+        c[slot & 31] = value * quant[k & 63]
+        if slot != 16 && value != 0 { kind = 2 }
+    }
+    // Nothing further is kept, so only code lengths matter.
+    while k < 63 {
+        if b.n < 32 { b.refill(data) }
+        let many = skip[b.acc >> 53]
+        // Near the end the lookup may reach into the next block.
+        if many != 0 && k + (many >> 8) - (many >> 16) * 255 <= 63 {
+            b.acc <<= (many & 63).to_u64()
+            b.n -= (many & 63).to_u64()
+            if many >> 16 != 0 { return kind }
+            k += many >> 8
+            continue
+        }
+        let e = ac.fast[b.acc >> 53]
+        if e & LONG != 0 { e = ac.long_entry(b.acc, false) }
+        let drop = (e & 63).to_u64()
+        if drop == 0 { return 0 }
+        b.acc <<= drop
+        b.n -= drop
+        k += (e >> 8) & 127
+    }
+    kind
+}
+
+@inline(always)
+priv fn byte_of(v: i32) -> u32 { std.num.min<i32>(std.num.max<i32>(v, 0), 255).to_u32() }
+
+/// The 4x4 inverse DCT, the same integers as `jpeg-decoder`'s.
+@overflow(wrap) @inline(always)
+priv fn idct4(c: [i32], mut plane: [u8], at: u64, stride: u64) {
+    let c0 = std.simd.i32x4.load_slice(c, 0)
+    let c1 = std.simd.i32x4.load_slice(c, 4)
+    let c2 = std.simd.i32x4.load_slice(c, 8)
+    let c3 = std.simd.i32x4.load_slice(c, 12)
+    let x0 = (c0 + c2) << four(2)
+    let x2 = (c0 - c2) << four(2)
+    let p = (c1 + c3) * four(2217) + four(512)
+    let t0 = (p + c3 * four(-7567)) >> four(10)
+    let t2 = (p + c1 * four(3135)) >> four(10)
+    let (r0, r1, r2, r3) = transposed(x0 + t2, x2 + t0, x2 - t0, x0 - t2)
+    let bias = four((1i32 << 16) + (128i32 << 17))
+    x0 = ((r0 + r2) << four(12)) + bias
+    x2 = ((r0 - r2) << four(12)) + bias
+    p = (r1 + r3) * four(2217)
+    t0 = p + r3 * four(-7567)
+    t2 = p + r1 * four(3135)
+    // Column by column; turned into rows on the way out.
+    let columns = pack16(x0 + t2, x2 + t0, x2 - t0, x0 - t2, four(17))
+    let rows = [0u8; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(columns, std.simd.u8x16.from_array([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15])), mut rows, 0)
+    for i in 0..4u64 { std.bytes.store_u32_le_slice(mut plane, at + i * stride, std.bytes.load_u32_le(rows, i * 4)) }
+}
+
+@inline(always)
+priv fn four(v: i32) -> simd<i32, 4> { std.simd.i32x4.splat(v) }
+
+@inline(always)
+priv fn transposed(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>, simd<i32, 4>, simd<i32, 4>) {
+    let (ac0, ac1) = interleaved(a, c)
+    let (bd0, bd1) = interleaved(b, d)
+    let (r0, r1) = interleaved(ac0, bd0)
+    let (r2, r3) = interleaved(ac1, bd1)
+    (r0, r1, r2, r3)
+}
+
+@inline(always)
+priv fn interleaved(a: simd<i32, 4>, b: simd<i32, 4>) -> (simd<i32, 4>, simd<i32, 4>) {
+    let x = std.simd.i32x4.to_array(a)
+    let y = std.simd.i32x4.to_array(b)
+    (std.simd.i32x4.from_array([x[0], y[0], x[1], y[1]]), std.simd.i32x4.from_array([x[2], y[2], x[3], y[3]]))
+}
+
+@overflow(wrap) @inline(always)
+priv fn idct2(c: view [i32; 32], mut plane: [u8], at: u64, stride: u64) {
+    let bias = 4i32 + 1024
+    let x0 = c[0] + c[4] + bias
+    let x2 = c[0] - c[4] + bias
+    let x1 = c[1] + c[5]
+    let x3 = c[1] - c[5]
+    plane[at] = byte_of((x0 + x1) >> 3).to_u8()
+    plane[at + 1] = byte_of((x0 - x1) >> 3).to_u8()
+    plane[at + stride] = byte_of((x2 + x3) >> 3).to_u8()
+    plane[at + stride + 1] = byte_of((x2 - x3) >> 3).to_u8()
+}
+
+/// One component's samples: `size` of them, in rows `stride` bytes apart.
+priv struct Plane { samples: Vec<u8>, stride: u64, size: Size }
+
+/// Decodes the scan at `scale` eighths (1, 2 or 4).
+priv fn shrink_baseline(f: view Baseline, data: [u8], scale: u32) -> Raster fails { Fault } {
+    let h_max = f.components[0].h
+    let v_max = f.components[0].v
+    let across = (f.size.w + h_max * 8 - 1) / (h_max * 8)
+    let down = (f.size.h + v_max * 8 - 1) / (v_max * 8)
+    let planes: Vec<Plane> = []
+    for c in f.components {
+        let stride = (across * c.h * scale).to_u64()
+        let size = Size {
+            w: (f.size.w * c.h * scale + h_max * 8 - 1) / (h_max * 8),
+            h: (f.size.h * c.v * scale + v_max * 8 - 1) / (v_max * 8),
+        }
+        planes.push(Plane { samples: Vec.filled(stride * (down * c.v * scale).to_u64(), 0u8), stride, size })
+    }
+    let shrink = Shrink.new(scale, f)
+    let bits = JpegBits { at: f.at, acc: 0, n: 0, marker: 0, missing: 0 }
+    let preds = [0i32; 3]
+    let left = f.restart
+    let expected: u8 = 0xd0
+    for y in 0..down {
+        let x: u32 = 0
+        while x < across {
+            if f.restart > 0 && left == 0 {
+                if !bits.restart(data, expected) { fail Fault.DecodeFailed }
+                expected = if expected == 0xd7 { 0xd0 } else { expected + 1 }
+                preds = [0; 3]
+                left = f.restart
+            }
+            let run = if f.restart > 0 { std.num.min<u32>(left, across - x) } else { across - x }
+            if !f.mcu_run(data, mut bits, shrink, scale, x, y, run, mut preds, mut planes) { fail Fault.DecodeFailed }
+            x += run
+            if f.restart > 0 { left -= run }
+        }
+        // Decoded past the end of the file.
+        if bits.missing > bits.n { fail Fault.DecodeFailed }
+    }
+    render_planes(planes, Size { w: (f.size.w * scale + 7) / 8, h: (f.size.h * scale + 7) / 8 }, h_max, v_max)
+}
+
+/// Decodes `run` MCUs of row `y` from column `x`. False on a bad code.
+@overflow(wrap)
+priv fn Baseline.mcu_run(f: view Baseline, data: [u8], mut bits: JpegBits, s: view Shrink, scale: u32, x: u32, y: u32, run: u32, mut preds: [i32; 3], mut planes: Vec<Plane>) -> bool {
+    let b = bits
+    let size = scale.to_u64()
+    let c = [0i32; 32]
+    for mx in x..x + run {
+        for i in 0..f.components.len() {
+            let part = f.components[i]
+            let stride = planes[i].stride
+            for v in 0..part.v {
+                for h in 0..part.h {
+                    let at = (y * part.v + v).to_u64() * size * stride + (mx * part.h + h).to_u64() * size
+                    let kind = b.block(data, f.dc[part.dc], f.ac[part.ac], f.quant[part.table], s, s.skip[part.ac], s.pairs[part.ac], mut preds[i], mut c)
+                    if kind == 0 { return false }
+                    let out = planes[i].samples.view_of_mut()
+                    if scale == 1 || kind == 1 {
+                        let flat = byte_of(if scale == 1 { (c[0] + 1024) / 8 } else if scale == 2 { (c[0] + 1028) >> 3 } else { ((c[0] << 14) + (1i32 << 16) + (128i32 << 17)) >> 17 })
+                        if scale == 4 {
+                            for r in 0..4u64 { std.bytes.store_u32_le_slice(mut out, at + r * stride, flat * 0x0101_0101) }
+                        } else if scale == 2 {
+                            std.bytes.store_u16_le_slice(mut out, at, (flat * 0x0101).to_u16())
+                            std.bytes.store_u16_le_slice(mut out, at + stride, (flat * 0x0101).to_u16())
+                        } else {
+                            out[at] = flat.to_u8()
+                        }
+                    } else {
+                        if scale == 4 { idct4(c, mut out, at, stride) } else { idct2(c, mut out, at, stride) }
+                    }
+                    if kind == 2 { c = [0; 32] }
+                }
+            }
+        }
+    }
+    bits = b
+    true
+}
+
+/// Upsamples chroma with `jpeg-decoder`'s triangle filters and converts to RGBA.
+priv fn render_planes(planes: [Plane], size: Size, h_ratio: u32, v_ratio: u32) -> Raster {
+    let w = size.w.to_u64()
+    let h = size.h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let dst = pixels.view_of_mut()
+    let luma = planes[0].samples.view_of()
+    if planes.len() == 1 {
+        for y in 0..h { image.jpeg.render_gray_row(luma, y * planes[0].stride, size.w, mut dst, y * w * 4) }
+        return Raster { size, pixels: move pixels, opaque: true }
+    }
+    let cw = planes[1].size.w.to_u64()
+    let ch = planes[1].size.h.to_u64()
+    let stride = planes[1].stride
+    let cb = planes[1].samples.view_of()
+    let cr = planes[2].samples.view_of()
+    let straight = h_ratio == 1 && v_ratio == 1
+    let line = std.num.max<u64>(cw * 2, w) + 64
+    let cb_line: Vec<u8> = Vec.filled(if straight { 0 } else { line }, 0u8)
+    let cr_line: Vec<u8> = Vec.filled(if straight { 0 } else { line }, 0u8)
+    // Rows are padded so the vector loops may read past the samples.
+    let near: Vec<u8> = Vec.filled(cw + 32, 0u8)
+    let far: Vec<u8> = Vec.filled(cw + 32, 0u8)
+    for y in 0..h {
+        if straight {
+            image.jpeg.render_ycc_444_row(luma, y * planes[0].stride, cb, y * stride, cr, y * stride, size.w, mut dst, y * w * 4)
+            continue
+        }
+        let row = if v_ratio == 2 { y / 2 } else { y }
+        let other = if v_ratio == 1 { row } else if y % 2 == 0 { if row > 0 { row - 1 } else { 0 } } else { std.num.min<u64>(row + 1, ch - 1) }
+        for plane in 0..2u64 {
+            let src: [u8] = if plane == 0 { cb } else { cr }
+            near.copy_from_slice(0, src, row * stride, cw)
+            far.copy_from_slice(0, src, other * stride, cw)
+            let out = if plane == 0 { cb_line.view_of_mut() } else { cr_line.view_of_mut() }
+            if h_ratio == 2 { widen_chroma(near.view_of(), far.view_of(), cw, v_ratio == 2, mut out) }
+            else { blend_chroma(near.view_of(), far.view_of(), cw, mut out) }
+        }
+        image.jpeg.render_ycc_444_row(luma, y * planes[0].stride, cb_line.view_of(), 0, cr_line.view_of(), 0, size.w, mut dst, y * w * 4)
+    }
+    Raster { size, pixels: move pixels, opaque: true }
+}
+
+/// `near` weighted 3 to 1 with `far`.
+@overflow(wrap)
+priv fn blend_chroma(near: [u8], far: [u8], n: u64, mut out: [u8]) {
+    for i in 0..n { out[i] = ((near[i].to_u32() * 3 + far[i].to_u32() + 2) >> 2).to_u8() }
+}
+
+/// Doubles a chroma row's width. With `vertical`, first blends it with the row on the far side.
+@overflow(wrap)
+priv fn widen_chroma(near: [u8], far: [u8], n: u64, vertical: bool, mut out: [u8]) {
+    // In sixteenths with `vertical`, in quarters without.
+    let round: u32 = if vertical { 8 } else { 2 }
+    let shift: u32 = if vertical { 4 } else { 2 }
+    let first = if vertical { near[0].to_u32() * 3 + far[0].to_u32() } else { near[0].to_u32() }
+    let end = if vertical { near[n - 1].to_u32() * 3 + far[n - 1].to_u32() } else { near[n - 1].to_u32() }
+    out[0] = (if vertical { (first + 2) >> 2 } else { first }).to_u8()
+    // Samples i - 1 and i give output bytes 2i - 1 and 2i.
+    let i: u64 = 1
+    let three = std.simd.i16x16.splat(3)
+    let half = std.simd.i16x16.splat(round.to_u16().to_i16())
+    let down = std.simd.i16x16.splat(shift.to_u16().to_i16())
+    let eight = std.simd.i16x16.splat(8)
+    while i + 16 <= n {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(near, i - 1))
+        let b = std.simd.i16x16.widen_u8(std.simd.u8x16.load(near, i))
+        if vertical {
+            a = a * three + std.simd.i16x16.widen_u8(std.simd.u8x16.load(far, i - 1))
+            b = b * three + std.simd.i16x16.widen_u8(std.simd.u8x16.load(far, i))
+        }
+        let odd = (a * three + b + half) >> down
+        let even = (b * three + a + half) >> down
+        std.simd.i16x16.store(odd | (even << eight), mut out, i * 2 - 1)
+        i += 16
+    }
+    while i < n {
+        let a = near[i - 1].to_u32()
+        let b = near[i].to_u32()
+        if vertical {
+            a = a * 3 + far[i - 1].to_u32()
+            b = b * 3 + far[i].to_u32()
+        }
+        out[i * 2 - 1] = ((a * 3 + b + round) >> shift).to_u8()
+        out[i * 2] = ((b * 3 + a + round) >> shift).to_u8()
+        i += 1
+    }
+    out[n * 2 - 1] = (if vertical { (end + 2) >> 2 } else { end }).to_u8()
+}

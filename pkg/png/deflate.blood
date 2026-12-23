@@ -1,0 +1,582 @@
+/// A one-pass zlib compressor for filtered image rows. It keeps a window of the raw stream, finds
+/// matches row by row, and ends a block where the statistics change.
+namespace png
+
+/// How far back a match may reach.
+priv const HISTORY: u64 = 32_768
+/// Raw bytes taken between two moves of the window. More doesn't help and leaves the cache.
+priv const WINDOW_STEP: u64 = 49_152
+/// Room past the filled part for vector reads and writes.
+priv const WINDOW_PAD: u64 = 64
+
+/// 2048 buckets of 32 bytes: more would leave the cache too.
+priv const HASH_BITS: u32 = 11
+
+/// Statistics are compared after this many symbols.
+priv const PIECE: u64 = 1500
+/// The most a block can hold.
+priv const BLOCK_LITERALS: u64 = 49_152
+priv const BLOCK_TOKENS: u64 = 32_768
+/// Deflate's longest match.
+priv const LONGEST: u64 = 258
+
+/// What a new block has to save, in bits: about the size of its code lengths.
+priv const SPLIT_GAIN: f32 = 700.0
+
+@derive(Copy)
+priv struct Search {
+    /// Bytes per pixel: flat areas repeat at this distance.
+    pixel: u64
+    /// Bytes per row, the filter's included.
+    row: u64
+    /// Unfiltered rows: text and shapes, where more effort and short matches pay. The residuals of
+    /// photos have cheap literals and few useful matches.
+    thorough: bool
+}
+
+@derive(Copy)
+priv struct Match { len: u64, distance: u64, score: u64 }
+
+pub struct Deflate {
+    priv row: u64
+    priv pixel: u64
+    /// For each row not searched yet, whether it is unfiltered.
+    priv waiting: Vec<bool>
+    /// Raw bytes; `at..fill` are not searched yet.
+    priv window: Vec<u8>
+    priv at: u64
+    priv fill: u64
+    /// Recent places by [[key_at]]. A bucket holds four places and then their keys, newest first,
+    /// so one comparison finds the candidates.
+    priv buckets: Vec<u8>
+    /// Added to window indexes in `buckets`, so moving the window leaves those alone. Wraps.
+    priv base: u32
+    /// Grows with bytes that had no match, and the steps between searches with it.
+    priv misses: u64
+    /// The open block: its literals, and per match how many literals precede it since the last one
+    /// (from bit 32), its length less 3 (from bit 16) and its distance less 1.
+    priv literals: Vec<u8>
+    priv literal_count: u64
+    priv tokens: Vec<u64>
+    priv token_count: u64
+    priv run: u64
+    /// Symbol counts of the block up to `piece_literals` and `piece_tokens`; the piece after them
+    /// isn't assigned to a block yet.
+    priv counts: [u32; 320]
+    priv bits: f32
+    priv piece_literals: u64
+    priv piece_tokens: u64
+    priv adler: u32
+    priv acc: u64
+    priv used: u64
+    priv preamble: Preamble
+}
+
+/// Starts a zlib stream at the end of `out`, of rows of `row` bytes with `pixel` bytes per pixel.
+pub fn Deflate.start(row: u64, pixel: u64, mut out: Vec<u8>) -> Deflate {
+    out.push_bytes(b"\x78\x01")
+    Deflate {
+        row, pixel, waiting: [],
+        window: Vec.filled(HISTORY + std.num.max<u64>(WINDOW_STEP, row) + WINDOW_PAD, 0u8), at: 0, fill: 0,
+        base: HISTORY.to_u32() + 1, buckets: Vec.filled(32u64 << HASH_BITS.to_u64(), 0u8), misses: 0,
+        literals: Vec.filled(BLOCK_LITERALS + 2 * PIECE + WINDOW_PAD, 0u8), literal_count: 0,
+        tokens: Vec.filled(BLOCK_TOKENS + 2 * PIECE, 0u64), token_count: 0, run: 0,
+        counts: [0; 320], bits: 0.0, piece_literals: 0, piece_tokens: 0,
+        adler: 1, acc: 0, used: 0, preamble: Preamble.new(),
+    }
+}
+
+/// Makes room for a row and returns where in the window it goes.
+@overflow(wrap)
+pub fn Deflate.reserve(mut z: Deflate, mut out: Vec<u8>) -> u64 {
+    if z.fill + z.row + WINDOW_PAD > z.window.len() {
+        z.search_waiting(mut out)
+        let drop = z.fill - std.num.min<u64>(z.fill, HISTORY)
+        z.window.copy_within(0, drop, z.fill - drop)
+        z.base += drop.to_u32()
+        z.fill -= drop
+        z.at -= drop
+    }
+    z.fill
+}
+
+/// Takes the row written where [[Deflate.reserve]] said.
+@overflow(wrap)
+pub fn Deflate.commit(mut z: Deflate, unfiltered: bool) {
+    z.adler = std.compress.deflate.adler32_from(z.adler, z.window.view_of()[z.fill..z.fill + z.row])
+    z.fill += z.row
+    z.waiting.push(unfiltered)
+}
+
+/// Takes a row of zeros after the filter's byte `first`; their checksum has a closed form.
+@overflow(wrap)
+pub fn Deflate.commit_zeros(mut z: Deflate, first: u8) {
+    std.slice.fill(mut z.window[z.fill..z.fill + z.row], 0)
+    z.window[z.fill] = first
+    let a = ((z.adler & 0xffff) + first.to_u32()) % 65521
+    let b = ((z.adler >> 16).to_u64() + (z.row % 65521) * a.to_u64()) % 65521
+    z.adler = (b.to_u32() << 16) | a
+    z.fill += z.row
+    z.waiting.push(false)
+}
+
+/// Rows wait until the window is full, so that matches can run on into the next ones.
+@overflow(wrap)
+priv fn Deflate.search_waiting(mut z: Deflate, mut out: Vec<u8>) {
+    let to = z.fill - z.waiting.len() * z.row
+    for i in 0..z.waiting.len() {
+        to += z.row
+        z.search(to, Search { pixel: z.pixel, row: z.row, thorough: z.waiting[i] }, mut out)
+    }
+    z.waiting.clear()
+}
+
+/// Ends the stream.
+@overflow(wrap)
+pub fn Deflate.finish(mut z: Deflate, mut out: Vec<u8>) {
+    z.search_waiting(mut out)
+    z.end_piece(mut out)
+    z.close_block(true, mut out)
+    if z.used > 0 { out.push(z.acc.to_u8()) }
+    out.push_u32_be(z.adler)
+}
+
+/// How many bytes from `at` on equal those `back` before them, up to `end`.
+@overflow(wrap) @inline(always)
+priv fn equal_bytes(win: [u8], at: u64, back: u64, end: u64) -> u64 {
+    let i = at
+    if i + 8 <= end {
+        // Most matches are short, and this is cheaper than a vector's bitmask on ARM.
+        let different = std.bytes.load_u64_le(win, i) ^ std.bytes.load_u64_le(win, i - back)
+        if different != 0 { return different.trailing_zeros() >> 3 }
+        i += 8
+    }
+    while i + 32 <= end {
+        let different = (std.simd.u8x16.load(win, i) ^ std.simd.u8x16.load(win, i - back))
+            | (std.simd.u8x16.load(win, i + 16) ^ std.simd.u8x16.load(win, i + 16 - back))
+        if !std.simd.boolx16.all(different == std.simd.u8x16.splat(0)) { break }
+        i += 32
+    }
+    while i + 8 <= end {
+        let different = std.bytes.load_u64_le(win, i) ^ std.bytes.load_u64_le(win, i - back)
+        if different != 0 { return i - at + (different.trailing_zeros() >> 3) }
+        i += 8
+    }
+    while i < end && win[i] == win[i - back] { i += 1 }
+    i - at
+}
+
+/// Takes the match at `back` if it is longer than `best.len` and scores higher: sixteen points
+/// a byte, less three for each extra bit of the distance.
+@overflow(wrap) @inline(always)
+priv fn Match.consider(mut best: Match, win: [u8], at: u64, back: u64, end: u64) {
+    // Also refuses 0 and distances into bytes that left the window.
+    if back - 1 >= std.num.min<u64>(at, HISTORY) { return }
+    // The last four bytes a longer match needs; most candidates fail here.
+    let tail = at + best.len - 3
+    if std.bytes.load_u32_le(win, tail) != std.bytes.load_u32_le(win, tail - back) { return }
+    let len = equal_bytes(win, at, back, end)
+    if len <= best.len { return }
+    let extra = (30 - ((back - 1).to_u32() | 2).leading_zeros()).to_u64()
+    let score = std.num.min<u64>(len, LONGEST) * 16 - extra * 3
+    if score > best.score { best = Match { len, distance: back, score } }
+}
+
+/// Identifies the bytes a match at `at` has to share: exactly four for unfiltered rows, else a
+/// hash of eight. The top bits pick the bucket.
+@overflow(wrap) @inline(always)
+priv fn key_at(win: [u8], at: u64, thorough: bool) -> u32 {
+    if thorough { return std.bytes.load_u32_le(win, at) * 0x9e37_79b1 }
+    ((std.bytes.load_u64_le(win, at) * 0x9e37_79b1_85eb_ca87) >> 32).to_u32()
+}
+
+@overflow(wrap) @inline(always)
+priv fn bucket_of(key: u32) -> u64 { (key >> (32 - HASH_BITS)).to_u64() * 32 }
+
+/// Puts `word` before the first three lanes of `lanes`.
+@overflow(wrap) @inline(always)
+priv fn shift_in(lanes: simd<u8, 16>, word: u32) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(std.simd.u32x4.splat(word), mut t, 0)
+    std.simd.u8x16.alignr(std.simd.u8x16.load(t, 0), lanes, 12)
+}
+
+@overflow(wrap) @inline(always)
+priv fn remember(mut buckets: [u8], key: u32, place: u32) {
+    let b = bucket_of(key)
+    std.simd.u8x16.store(shift_in(std.simd.u8x16.load(buckets, b), place), mut buckets, b)
+    std.simd.u8x16.store(shift_in(std.simd.u8x16.load(buckets, b + 16), key), mut buckets, b + 16)
+}
+
+@overflow(wrap) @inline(always)
+priv fn remember_all(mut buckets: [u8], win: [u8], from: u64, to: u64, base: u32, thorough: bool) {
+    let at = from
+    while at < to {
+        remember(mut buckets, key_at(win, at, thorough), base + at.to_u32())
+        at += 1
+    }
+}
+
+/// Improves on `best` with the matches at `at`, whose [[key_at]] is `key`.
+@overflow(wrap) @inline(always)
+priv fn Match.improve(mut best: Match, win: [u8], buckets: [u8], at: u64, key: u32, end: u64, base: u32, search: Search) {
+    // A flat area repeats its pixel, or leaves residuals of zero.
+    best.consider(win, at, if search.thorough { search.pixel } else { 1 }, end)
+    if best.distance != 0 && best.len >= 32 { return }
+    // Only flat runs are taken whole.
+    let near = std.num.min<u64>(end, at + LONGEST)
+    best.consider(win, at, search.row, near)
+    if best.distance != 0 && best.len >= 16 { return }
+    let b = bucket_of(key)
+    let hits = std.simd.boolx4.bitmask(std.simd.u32x4.load(buckets, b + 16) == std.simd.u32x4.splat(key))
+    while hits != 0 {
+        let place = std.bytes.load_u32_le(buckets, b + hits.trailing_zeros().to_u64() * 4)
+        best.consider(win, at, (base + at.to_u32() - place).to_u64(), near)
+        hits &= hits - 1
+    }
+}
+
+/// Turns the window's bytes up to `to` into literals and matches; one that starts there may run on
+/// to the end of the filled part.
+@overflow(wrap)
+priv fn Deflate.search(mut z: Deflate, to: u64, search: Search, mut out: Vec<u8>) {
+    let end = z.fill
+    let at = z.at
+    let anchor = at
+    // A match needs four bytes.
+    let last = std.num.min<u64>(to, end - std.num.min<u64>(end, 4))
+    let base = z.base
+    // Shorter matches of residuals cost more than their literals.
+    let none = Match { len: if search.thorough { 3 } else { 7 }, distance: 0, score: 0 }
+    let patience: u64 = if search.thorough { 8 } else { 4 }
+    let misses = z.misses
+    while at < last {
+        let best = none
+        let key = key_at(z.window, at, search.thorough)
+        best.improve(z.window, z.buckets, at, key, end, base, search)
+        let buckets = z.buckets.view_of_mut()
+        remember(mut buckets, key, base + at.to_u32())
+        if best.distance == 0 {
+            let step = std.num.min<u64>(1 + (misses >> patience), 32)
+            misses += step
+            at += step
+            if at - anchor > PIECE {
+                at = std.num.min<u64>(at, to)
+                z.add_literals(anchor, at, mut out)
+                anchor = at
+            }
+            continue
+        }
+        // The literal before a later match has to pay off.
+        while best.len < 16 && at + 1 < last {
+            let next = Match { len: std.num.max<u64>(best.len - 2, none.len), distance: 0, score: best.score + 8 }
+            key = key_at(z.window, at + 1, search.thorough)
+            next.improve(z.window, buckets, at + 1, key, end, base, search)
+            if next.distance == 0 { break }
+            best = next
+            at += 1
+            remember(mut buckets, key, base + at.to_u32())
+        }
+        misses = if search.thorough || best.len >= 64 { 0 } else { misses - misses / 4 }
+        let next = at + best.len
+        // The first and last few places in a match are where later ones start.
+        let stop = std.num.min<u64>(next, last)
+        let few = std.num.min<u64>(at + 5, stop)
+        remember_all(mut buckets, z.window, at + 1, few, base, search.thorough)
+        remember_all(mut buckets, z.window, std.num.max<u64>(few, next - 4), stop, base, search.thorough)
+        while at > anchor && at > best.distance && z.window[at - 1] == z.window[at - 1 - best.distance] {
+            at -= 1
+            best.len += 1
+        }
+        z.add_literals(anchor, at, mut out)
+        z.add_match(best.len, best.distance, mut out)
+        at = next
+        anchor = next
+    }
+    if anchor < to {
+        z.add_literals(anchor, to, mut out)
+        at = to
+    }
+    z.at = at
+    z.misses = misses
+}
+
+@overflow(wrap)
+priv fn Deflate.add_literals(mut z: Deflate, from: u64, to: u64, mut out: Vec<u8>) {
+    let win = z.window.view_of()
+    let dst = z.literals.view_of_mut()
+    let i = from
+    let put = z.literal_count
+    while i < to {
+        std.simd.u8x16.store(std.simd.u8x16.load(win, i), mut dst, put)
+        i += 16
+        put += 16
+    }
+    z.literal_count += to - from
+    z.run += to - from
+    if z.literal_count - z.piece_literals + (z.token_count - z.piece_tokens) >= PIECE { z.end_piece(mut out) }
+}
+
+@overflow(wrap)
+priv fn Deflate.add_match(mut z: Deflate, len: u64, distance: u64, mut out: Vec<u8>) {
+    let left = len
+    while left > 0 {
+        // Never leaves one or two: a match has at least three bytes.
+        let take = if left <= LONGEST { left } else if left < LONGEST + 3 { LONGEST - 3 } else { LONGEST }
+        z.tokens[z.token_count] = (z.run << 32) | ((take - 3) << 16) | (distance - 1)
+        z.token_count += 1
+        z.run = 0
+        left -= take
+        if z.literal_count - z.piece_literals + (z.token_count - z.piece_tokens) >= PIECE { z.end_piece(mut out) }
+    }
+}
+
+/// Symbol and number of extra bits of a match length less 3. The extra bits are the lowest ones.
+@overflow(wrap) @inline(always)
+priv fn length_symbol(v: u32) -> (u32, u32) {
+    if v == 255 { return (28, 0) }
+    let extra = 29 - (v | 4).leading_zeros()
+    ((extra << 2) + (v >> extra), extra)
+}
+
+/// The same for a distance less 1.
+@overflow(wrap) @inline(always)
+priv fn distance_symbol(v: u32) -> (u32, u32) {
+    let extra = 30 - (v | 2).leading_zeros()
+    ((extra << 1) + (v >> extra), extra)
+}
+
+/// Counts the symbols of `literals` and `tokens` into `counts`.
+@overflow(wrap)
+priv fn tally(literals: [u8], tokens: [u64], mut counts: [u32; 320]) {
+    // Equal neighbors would wait for each other's count in a single table.
+    let split = [0u32; 1024]
+    let i: u64 = 0
+    while i + 4 <= literals.len() {
+        let four = std.bytes.load_u32_le(literals, i)
+        split[four & 255] += 1
+        split[256 + ((four >> 8) & 255)] += 1
+        split[512 + ((four >> 16) & 255)] += 1
+        split[768 + (four >> 24)] += 1
+        i += 4
+    }
+    while i < literals.len() {
+        split[literals[i]] += 1
+        i += 1
+    }
+    let s: u64 = 0
+    while s < 256 {
+        let ab = std.simd.u32x4.load_slice(split, s) + std.simd.u32x4.load_slice(split, 256 + s)
+        let cd = std.simd.u32x4.load_slice(split, 512 + s) + std.simd.u32x4.load_slice(split, 768 + s)
+        std.simd.u32x4.store_slice(ab + cd, mut counts, s)
+        s += 4
+    }
+    for token in tokens {
+        let (length, _) = length_symbol(((token >> 16) & 255).to_u32())
+        let (distance, _) = distance_symbol((token & 0xffff).to_u32())
+        counts[257 + length] += 1
+        counts[LITLEN_SYMBOLS + distance.to_u64()] += 1
+    }
+}
+
+/// The bits of `v` as floats.
+@inline(always)
+priv fn as_f32x4(v: simd<u32, 4>) -> simd<f32, 4> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.f32x4.load(t, 0)
+}
+
+/// Integers below 2^23, plus 2^23, as floats: they are that number's fraction bits. LLVM 23 can't
+/// always compile the conversion instruction.
+@inline(always)
+priv fn above_2_23(v: simd<u32, 4>) -> simd<f32, 4> { as_f32x4(v | std.simd.u32x4.splat(0x4b00_0000)) }
+
+/// `n * log2(n)` for each lane, to about 0.01 per unit of `n`, which is below 2^23.
+@overflow(wrap) @inline(always)
+priv fn n_log_n(n: simd<u32, 4>) -> simd<f32, 4> {
+    let x = above_2_23(n) - std.simd.f32x4.splat(8_388_608.0)
+    let t = [0u8; 16]
+    std.simd.f32x4.store(x, mut t, 0)
+    let raw = std.simd.u32x4.load(t, 0)
+    let e = above_2_23(raw >> std.simd.u32x4.splat(23)) - std.simd.f32x4.splat(8_388_735.0)
+    // The fraction under the exponent of 1.
+    let m = as_f32x4((raw & std.simd.u32x4.splat(0x7f_ffff)) | std.simd.u32x4.splat(0x3f80_0000)) - std.simd.f32x4.splat(1.0)
+    // log2(1 + m) is near m, with a bulge of about m (1 - m) / 3 between the ends.
+    x * (e + m + m * (std.simd.f32x4.splat(1.0) - m) * std.simd.f32x4.splat(0.34))
+}
+
+/// The size of `counts` in bits under ideal codes, without extra bits and code lengths.
+@overflow(wrap)
+priv fn ideal_bits(counts: [u32; 320]) -> f32 {
+    let bits: f32 = 0.0
+    for (from, to) in [(0u64, LITLEN_SYMBOLS), (LITLEN_SYMBOLS, SYMBOLS)] {
+        let sum = std.simd.f32x4.splat(0.0)
+        let total = std.simd.u32x4.splat(0)
+        let i = from
+        while i < to {
+            let n = std.simd.u32x4.load_slice(counts, i)
+            total += n
+            sum += n_log_n(n)
+            i += 4
+        }
+        let all = std.simd.u32x4.splat(std.simd.u32x4.reduce_add(total))
+        bits += std.simd.f32x4.lane(n_log_n(all), 0) - std.simd.f32x4.reduce_add(sum)
+    }
+    bits
+}
+
+/// Adds the newest piece to the block, or closes the block before it if that saves bits.
+@overflow(wrap)
+priv fn Deflate.end_piece(mut z: Deflate, mut out: Vec<u8>) {
+    let piece = [0u32; 320]
+    tally(z.literals.view_of()[z.piece_literals..z.literal_count], z.tokens.view_of()[z.piece_tokens..z.token_count], mut piece)
+    let bits = ideal_bits(piece)
+    if z.piece_literals + z.piece_tokens > 0 {
+        let both = [0u32; 320]
+        for i in 0..SYMBOLS { both[i] = z.counts[i] + piece[i] }
+        let together = ideal_bits(both)
+        if together - z.bits - bits > SPLIT_GAIN || z.literal_count > BLOCK_LITERALS || z.token_count > BLOCK_TOKENS {
+            z.close_block(false, mut out)
+        } else {
+            piece = both
+            bits = together
+        }
+    }
+    z.counts = piece
+    z.bits = bits
+    z.piece_literals = z.literal_count
+    z.piece_tokens = z.token_count
+}
+
+/// Writes the block without the newest piece, and moves that to the front.
+@overflow(wrap)
+priv fn Deflate.close_block(mut z: Deflate, last: bool, mut out: Vec<u8>) {
+    let start = out.len()
+    let literals = z.piece_literals
+    let tokens = z.piece_tokens
+    z.counts[END_OF_BLOCK] = 1
+
+    let lens = [0u8; 320]
+    code_lengths(z.counts[0..LITLEN_SYMBOLS], MAX_CODE_BITS, mut lens[0..LITLEN_SYMBOLS])
+    code_lengths(z.counts[LITLEN_SYMBOLS..SYMBOLS], MAX_CODE_BITS, mut lens[LITLEN_SYMBOLS..SYMBOLS])
+    z.preamble.plan(lens)
+    let fixed = fixed_lengths()
+    let dynamic_bits = z.preamble.bits
+    let fixed_bits: u64 = 3
+    for i in 0..SYMBOLS {
+        dynamic_bits += z.counts[i].to_u64() * lens[i].to_u64()
+        fixed_bits += z.counts[i].to_u64() * fixed[i].to_u64()
+    }
+    // The three header bits, padding, and the length twice. Without matches the literals are the
+    // raw bytes; with some, a stored block would hardly be smaller.
+    let stored_bits = if tokens == 0 { 3 + 7 + 32 + literals * 8 } else { std.u64.MAX }
+    let extra: u64 = 0
+    for i in 0..tokens {
+        let token = z.tokens[i]
+        let (_, a) = length_symbol(((token >> 16) & 255).to_u32())
+        let (_, b) = distance_symbol((token & 0xffff).to_u32())
+        extra += (a + b).to_u64()
+    }
+
+    let least = std.num.min<u64>(std.num.min<u64>(dynamic_bits, fixed_bits) + extra, stored_bits)
+    let w = BitWriter { pos: start, acc: z.acc, used: z.used }
+    out.resize_u8(start + least / 8 + 32, 0)
+    let dst = out.view_of_mut()
+    if stored_bits == least {
+        w.put(mut dst, if last { 1 } else { 0 }, 3)
+        w.align(mut dst)
+        w.put(mut dst, literals | ((literals ^ 0xffff) << 16), 32)
+        let _ = std.slice.copy_bytes(mut dst[w.pos..w.pos + literals], z.literals.view_of()[0..literals])
+        w.pos += literals
+    } else {
+        if fixed_bits <= dynamic_bits {
+            lens = fixed
+            w.put(mut dst, if last { 3 } else { 2 }, 3)
+        } else {
+            z.preamble.write(last, mut w, mut dst)
+        }
+        let codes = [0u32; 320]
+        canonical_codes(lens[0..LITLEN_SYMBOLS], mut codes[0..LITLEN_SYMBOLS])
+        canonical_codes(lens[LITLEN_SYMBOLS..SYMBOLS], mut codes[LITLEN_SYMBOLS..SYMBOLS])
+        write_symbols(z.literals.view_of()[0..literals], z.tokens.view_of()[0..tokens], codes, mut w, mut dst)
+    }
+    z.acc = w.acc
+    z.used = w.used
+    out.truncate(w.pos)
+
+    // Literals after the block's last match were counted into the run before the next one.
+    let paired: u64 = 0
+    for i in 0..tokens { paired += z.tokens[i] >> 32 }
+    let tail = literals - paired
+    if z.token_count > tokens { z.tokens[tokens] -= tail << 32 } else { z.run -= tail }
+    z.literals.copy_within(0, literals, z.literal_count - literals)
+    z.tokens.copy_within(0, tokens, z.token_count - tokens)
+    z.literal_count -= literals
+    z.token_count -= tokens
+    z.piece_literals = 0
+    z.piece_tokens = 0
+}
+
+priv fn fixed_lengths() -> [u8; 320] {
+    let lens = [8u8; 320]
+    for i in 144..256u64 { lens[i] = 9 }
+    for i in 256..280u64 { lens[i] = 7 }
+    for i in LITLEN_SYMBOLS..SYMBOLS { lens[i] = 5 }
+    lens
+}
+
+/// Writes a block's symbols and its end.
+@overflow(wrap)
+priv fn write_symbols(literals: [u8], tokens: [u64], codes: [u32; 320], mut writer: BitWriter, mut out: [u8]) {
+    // A local can stay in registers.
+    let w = writer
+    // Every length's code with its extra bits, in the form of a code.
+    let lengths = [0u32; 256]
+    for v in 0..256u32 {
+        let (symbol, extra) = length_symbol(v)
+        let code = codes[257 + symbol]
+        let low = if v == 255 { 0 } else { v & ((1u32 << extra) - 1) }
+        lengths[v] = code + extra + (low << ((code & 63) + 6))
+    }
+    let from: u64 = 0
+    for token in tokens {
+        let to = from + (token >> 32)
+        write_literals(literals[from..to], codes, mut w, mut out)
+        from = to
+        let length = lengths[(token >> 16) & 255]
+        let v = (token & 0xffff).to_u32()
+        let (symbol, extra) = distance_symbol(v)
+        let code = codes[LITLEN_SYMBOLS + symbol.to_u64()]
+        let count = (length & 63).to_u64()
+        let bits = (length >> 6).to_u64() | ((code >> 6).to_u64() << count)
+        count += (code & 63).to_u64()
+        bits |= (v & ((1u32 << extra) - 1)).to_u64() << count
+        w.put(mut out, bits, count + extra.to_u64())
+    }
+    write_literals(literals[from..literals.len()], codes, mut w, mut out)
+    let end = codes[END_OF_BLOCK]
+    w.put(mut out, (end >> 6).to_u64(), (end & 63).to_u64())
+    writer = w
+}
+
+@overflow(wrap) @inline(always)
+priv fn write_literals(literals: [u8], codes: [u32; 320], mut w: BitWriter, mut out: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= literals.len() {
+        let four = std.bytes.load_u32_le(literals, i)
+        let a = codes[four & 255]
+        let b = codes[(four >> 8) & 255]
+        let c = codes[(four >> 16) & 255]
+        let d = codes[four >> 24]
+        let ab = (a >> 6) | ((b >> 6) << (a & 31))
+        let cd = (c >> 6) | ((d >> 6) << (c & 31))
+        w.put(mut out, ab.to_u64() | (cd.to_u64() << ((a + b) & 63).to_u64()), ((a + b + c + d) & 63).to_u64())
+        i += 4
+    }
+    while i < literals.len() {
+        let code = codes[literals[i]]
+        w.put(mut out, (code >> 6).to_u64(), (code & 63).to_u64())
+        i += 1
+    }
+}

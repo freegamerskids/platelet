@@ -1,0 +1,620 @@
+/// Decides which declaration wins for each property of each node, and computes its value.
+namespace css
+
+/// What a computed style needs besides [[Style]]: values that inherit in another form than they are
+/// used in, and those that only make sense together.
+@derive(Copy)
+priv struct Kept {
+    /// Head of the custom properties in [[Variables]].
+    variables: u32
+    /// Of a unitless line height, which multiplies each element's own font size; else negative.
+    line_factor: f32
+    word_break: base.WordBreak
+    break_anywhere: bool
+    /// Below: not inherited.
+    drawn: Edges<bool>
+    clip_x: bool
+    clip_y: bool
+    webkit_box: bool
+    vertical: bool
+    column_start: Line
+    column_end: Line
+    row_start: Line
+    row_end: Line
+}
+
+/// A style in the making.
+priv struct Draft { style: Style, kept: Kept }
+
+priv const NORMAL_TEXT: base.TextStyle = base.TextStyle { families: 0, size: 16.0, weight: 400.0, italic: false, letter_spacing: 0.0, line_height: -1.0, transform: .None }
+
+/// Every property at its initial value.
+priv fn initial() -> Draft {
+    Draft {
+        style: Style {
+            display: .Inline, position: .Static, inset: Edges.all(AUTO), width: AUTO, height: AUTO, min_width: AUTO, min_height: AUTO,
+            max_width: AUTO, max_height: AUTO, aspect_ratio: 0.0, border_box: false, margin: Edges.all(ZERO), padding: Edges.all(ZERO),
+            // `medium`, which shows once there is a border style.
+            border: Edges.all(3.0f32), border_color: Edges.all(base.BLACK), radius: Edges.all(ZERO), clip: false, direction: .Row, wrap: .NoWrap,
+            grow: 0.0, shrink: 1.0, basis: AUTO, align_items: .Normal, align_self: .Auto, align_content: .Normal, justify_content: .Normal,
+            justify_items: .Normal, justify_self: .Auto, order: 0, row_gap: ZERO, column_gap: ZERO, columns: [], rows: [],
+            auto_columns: .Auto, auto_rows: .Auto, column: Placement { start: 0, span: 1 }, row: Placement { start: 0, span: 1 },
+            text: NORMAL_TEXT, color: base.BLACK, align: .Start, white_space: .Normal, word_break: .Normal, ellipsis: false, line_clamp: 0,
+            decoration: .None, background: base.TRANSPARENT, gradients: [], shadows: [], opacity: 1.0, fit: .Fill,
+        },
+        kept: Kept {
+            variables: NO_VARIABLES, line_factor: -1.0, word_break: .Normal, break_anywhere: false, drawn: Edges.all(false), clip_x: false,
+            clip_y: false, webkit_box: false, vertical: false, column_start: .Auto, column_end: .Auto, row_start: .Auto, row_end: .Auto,
+        },
+    }
+}
+
+/// Takes the inherited properties from a parent.
+priv fn inherit(mut d: Draft, style: Style, kept: Kept) {
+    d.style.text = style.text
+    d.style.color = style.color
+    d.style.align = style.align
+    d.style.white_space = style.white_space
+    d.style.word_break = style.word_break
+    d.kept.variables = kept.variables
+    d.kept.line_factor = kept.line_factor
+    d.kept.word_break = kept.word_break
+    d.kept.break_anywhere = kept.break_anywhere
+}
+
+/// List items (tracks, stops, shadows) in all styles together. Past this, lists stay empty: a rule
+/// for every node could otherwise fill the memory.
+priv const MAX_ITEMS: u64 = 1 << 20
+priv const MAX_FAMILIES: u64 = 1000
+
+/// Results shared by all nodes.
+priv struct Shared {
+    families: Vec<Vec<str>>
+    /// Ids of the lists in the sheet by the index of their first token, to read each only once.
+    known: Vec<(u32, u32)>
+    items: u64
+}
+
+/// Counts list items about to be stored; false once there is no room.
+pub fn Shared.admit(mut s: Shared, items: u64) -> bool {
+    let fits = s.items + items <= MAX_ITEMS
+    if fits { s.items += items }
+    fits
+}
+
+priv fn Shared.family(mut s: Shared, move list: Vec<str>) -> u32 {
+    for i in 0..s.families.len() {
+        if s.families[i] == list { return i.to_u32() }
+    }
+    if s.families.len() >= MAX_FAMILIES { return 0 }
+    s.families.push(move list)
+    s.families.len().to_u32() - 1
+}
+
+priv fn length_of(value: Value, tokens: Tokens, context: Context) -> Len {
+    match value {
+        .Length(len) => len,
+        .LengthAt(at) => {
+            let p = Parser.new(tokens, Span { from: at, to: tokens.list.len().to_u32() }, context)
+            // Checked when it was parsed, but a negative result is only known now; the property's
+            // range is applied where it matters.
+            p.length(ANY_LENGTH) ?? ZERO
+        }
+        _ => ZERO,
+    }
+}
+
+/// For properties that can't be negative.
+priv fn size_of(value: Value, tokens: Tokens, context: Context) -> Len {
+    let len = length_of(value, tokens, context)
+    if len.pct == 0.0 && len.px < 0.0 { ZERO } else { len }
+}
+
+priv fn color_of(value: Value, tokens: Tokens, context: Context) -> base.Color {
+    match value {
+        .Color(color) => color,
+        .CurrentColor => context.color,
+        .ColorAt(at) => {
+            let p = Parser.new(tokens, Span { from: at, to: tokens.list.len().to_u32() }, context)
+            let color = p.color() ?? Rgba.of(base.TRANSPARENT)
+            color.quantize()
+        }
+        _ => base.TRANSPARENT,
+    }
+}
+
+priv fn flag_of(value: Value) -> bool { if value is .Flag(on) { on } else { false } }
+priv fn number_of(value: Value) -> f32 { if value is .Number(v) { v } else { 0.0 } }
+priv fn align_of_value(value: Value) -> Align { if value is .Align(a) { a } else { .Normal } }
+priv fn line_of(value: Value) -> Line { if value is .Line(l) { l } else { .Auto } }
+
+priv fn tracks_of(value: Value, tokens: Tokens, context: Context, mut shared: Shared) -> Vec<Track> {
+    let .List(span) = value else { return [] }
+    let p = Parser.new(tokens, span, context)
+    let tracks = p.tracks() ?? []
+    if shared.admit(tracks.len()) { tracks } else { [] }
+}
+
+priv fn track_of(value: Value, tokens: Tokens, context: Context) -> Track {
+    let .List(span) = value else { return .Auto }
+    let p = Parser.new(tokens, span, context)
+    p.track() ?? .Auto
+}
+
+/// Relative to an inherited weight, from the table in CSS Fonts.
+priv fn heavier(weight: f32) -> f32 { if weight < 350.0 { 400.0 } else if weight < 550.0 { 700.0 } else { std.f32.max(weight, 900.0) } }
+priv fn lighter(weight: f32) -> f32 { if weight < 100.0 { weight } else if weight < 550.0 { 100.0 } else if weight < 750.0 { 400.0 } else { 700.0 } }
+
+/// Chrome's limit.
+priv const MAX_FONT_SIZE: f32 = 10_000.0
+
+/// Sets one property. `from_sheet` tells that `tokens` are the sheet's own. `Inherit` and `Initial`
+/// are [[take]]'s.
+priv fn set(mut d: Draft, prop: Prop, value: Value, tokens: Tokens, context: Context, mut shared: Shared, from_sheet: bool) {
+    match prop {
+        .Display => if value is .Display(shown) {
+            d.kept.webkit_box = shown == Box.Webkit
+            if shown is .Plain(display) { d.style.display = display }
+        },
+        .Position => if value is .Position(position) { d.style.position = position },
+        .Inset(side) => d.style.inset.put(side, length_of(value, tokens, context)),
+        .Width => d.style.width = size_of(value, tokens, context),
+        .Height => d.style.height = size_of(value, tokens, context),
+        .MinWidth => d.style.min_width = size_of(value, tokens, context),
+        .MinHeight => d.style.min_height = size_of(value, tokens, context),
+        .MaxWidth => d.style.max_width = size_of(value, tokens, context),
+        .MaxHeight => d.style.max_height = size_of(value, tokens, context),
+        .AspectRatio => d.style.aspect_ratio = number_of(value),
+        .BoxSizing => d.style.border_box = flag_of(value),
+        .Margin(side) => d.style.margin.put(side, length_of(value, tokens, context)),
+        .Padding(side) => d.style.padding.put(side, size_of(value, tokens, context)),
+        .BorderWidth(side) => d.style.border.put(side, size_of(value, tokens, context).px),
+        .BorderStyle(side) => d.kept.drawn.put(side, flag_of(value)),
+        .BorderColor(side) => d.style.border_color.put(side, color_of(value, tokens, context)),
+        .Radius(side) => d.style.radius.put(side, size_of(value, tokens, context)),
+        .OverflowX => d.kept.clip_x = flag_of(value),
+        .OverflowY => d.kept.clip_y = flag_of(value),
+        .Direction => if value is .Direction(direction) { d.style.direction = direction },
+        .Wrap => if value is .Wrap(wrap) { d.style.wrap = wrap },
+        .Grow => d.style.grow = number_of(value),
+        .Shrink => d.style.shrink = number_of(value),
+        .Basis => d.style.basis = size_of(value, tokens, context),
+        .AlignItems => d.style.align_items = align_of_value(value),
+        .AlignSelf => d.style.align_self = align_of_value(value),
+        .AlignContent => d.style.align_content = align_of_value(value),
+        .JustifyContent => d.style.justify_content = align_of_value(value),
+        .JustifyItems => d.style.justify_items = align_of_value(value),
+        .JustifySelf => d.style.justify_self = align_of_value(value),
+        .Order => if value is .Integer(order) { d.style.order = order },
+        .RowGap => d.style.row_gap = size_of(value, tokens, context),
+        .ColumnGap => d.style.column_gap = size_of(value, tokens, context),
+        .Columns => d.style.columns = tracks_of(value, tokens, context, mut shared),
+        .Rows => d.style.rows = tracks_of(value, tokens, context, mut shared),
+        .AutoColumns => d.style.auto_columns = track_of(value, tokens, context),
+        .AutoRows => d.style.auto_rows = track_of(value, tokens, context),
+        .ColumnStart => d.kept.column_start = line_of(value),
+        .ColumnEnd => d.kept.column_end = line_of(value),
+        .RowStart => d.kept.row_start = line_of(value),
+        .RowEnd => d.kept.row_end = line_of(value),
+        .FontFamily => if value is .List(span) {
+            if from_sheet {
+                for (at, id) in shared.known {
+                    if at == span.from {
+                        d.style.text.families = id
+                        return
+                    }
+                }
+            }
+            let p = Parser.new(tokens, span, context)
+            let id = shared.family(p.families() ?? [])
+            if from_sheet { shared.known.push((span.from, id)) }
+            d.style.text.families = id
+        },
+        .FontSize => {
+            // The context is still the parent's.
+            let len = size_of(value, tokens, context)
+            d.style.text.size = std.f32.clamp(len.px + len.pct * context.em, 0.0, MAX_FONT_SIZE)
+        }
+        .FontWeight => match value {
+            .Heavier => d.style.text.weight = heavier(d.style.text.weight),
+            .Lighter => d.style.text.weight = lighter(d.style.text.weight),
+            _ => d.style.text.weight = number_of(value),
+        },
+        .FontStyle => d.style.text.italic = flag_of(value),
+        .LetterSpacing => d.style.text.letter_spacing = length_of(value, tokens, context).px,
+        .LineHeight => {
+            d.kept.line_factor = if value is .Number(factor) { factor } else { -1.0 }
+            let len = size_of(value, tokens, context)
+            d.style.text.line_height = if len.auto { -1.0 } else { std.f32.max(len.px + len.pct * context.em, 0.0) }
+        }
+        .TextTransform => if value is .Transform(transform) { d.style.text.transform = transform },
+        .Color => d.style.color = color_of(value, tokens, context),
+        .TextAlign => if value is .TextAlign(align) { d.style.align = align },
+        .WhiteSpace => if value is .WhiteSpace(space) { d.style.white_space = space },
+        .WordBreak => if value is .Break(word_break) { d.kept.word_break = word_break },
+        .OverflowWrap => d.kept.break_anywhere = flag_of(value),
+        .TextOverflow => d.style.ellipsis = flag_of(value),
+        .LineClamp => if value is .Integer(lines) { d.style.line_clamp = lines.to_u32() },
+        .BoxOrient => d.kept.vertical = flag_of(value),
+        .Decoration => if value is .Decoration(decoration) { d.style.decoration = decoration },
+        .BackgroundColor => d.style.background = color_of(value, tokens, context),
+        .BackgroundImage => {
+            d.style.gradients.clear()
+            if value is .List(span) {
+                let p = Parser.new(tokens, span, context)
+                let gradients: Vec<Gradient> = []
+                if (try p.background(true, mut gradients)) is .Err(_) { return }
+                let items: u64 = 0
+                for gradient in gradients {
+                    items += match gradient { .Linear { stops, .. } => stops.len(), .Radial { stops, .. } => stops.len() }
+                }
+                if shared.admit(items) { d.style.gradients = gradients }
+            }
+        }
+        .BoxShadow => {
+            d.style.shadows.clear()
+            if value is .List(span) {
+                let p = Parser.new(tokens, span, context)
+                let shadows = p.shadows() ?? []
+                if shared.admit(shadows.len()) { d.style.shadows = shadows }
+            }
+        }
+        .Opacity => d.style.opacity = number_of(value),
+        .ObjectFit => if value is .Fit(fit) { d.style.fit = fit },
+    }
+}
+
+/// Sets one property to what another node has, for `inherit` (the parent) and `initial`.
+priv fn take(mut d: Draft, prop: Prop, from: Style, kept: Kept, mut shared: Shared) {
+    match prop {
+        .Display => {
+            d.style.display = from.display
+            d.kept.webkit_box = false
+        }
+        .Position => d.style.position = from.position,
+        .Inset(side) => d.style.inset.put(side, from.inset.at(side)),
+        .Width => d.style.width = from.width,
+        .Height => d.style.height = from.height,
+        .MinWidth => d.style.min_width = from.min_width,
+        .MinHeight => d.style.min_height = from.min_height,
+        .MaxWidth => d.style.max_width = from.max_width,
+        .MaxHeight => d.style.max_height = from.max_height,
+        .AspectRatio => d.style.aspect_ratio = from.aspect_ratio,
+        .BoxSizing => d.style.border_box = from.border_box,
+        .Margin(side) => d.style.margin.put(side, from.margin.at(side)),
+        .Padding(side) => d.style.padding.put(side, from.padding.at(side)),
+        .BorderWidth(side) => d.style.border.put(side, from.border.at(side)),
+        .BorderStyle(side) => d.kept.drawn.put(side, kept.drawn.at(side)),
+        .BorderColor(side) => d.style.border_color.put(side, from.border_color.at(side)),
+        .Radius(side) => d.style.radius.put(side, from.radius.at(side)),
+        .OverflowX => d.kept.clip_x = kept.clip_x,
+        .OverflowY => d.kept.clip_y = kept.clip_y,
+        .Direction => d.style.direction = from.direction,
+        .Wrap => d.style.wrap = from.wrap,
+        .Grow => d.style.grow = from.grow,
+        .Shrink => d.style.shrink = from.shrink,
+        .Basis => d.style.basis = from.basis,
+        .AlignItems => d.style.align_items = from.align_items,
+        .AlignSelf => d.style.align_self = from.align_self,
+        .AlignContent => d.style.align_content = from.align_content,
+        .JustifyContent => d.style.justify_content = from.justify_content,
+        .JustifyItems => d.style.justify_items = from.justify_items,
+        .JustifySelf => d.style.justify_self = from.justify_self,
+        .Order => d.style.order = from.order,
+        .RowGap => d.style.row_gap = from.row_gap,
+        .ColumnGap => d.style.column_gap = from.column_gap,
+        .Columns => d.style.columns = if shared.admit(from.columns.len()) { from.columns.clone() } else { [] },
+        .Rows => d.style.rows = if shared.admit(from.rows.len()) { from.rows.clone() } else { [] },
+        .AutoColumns => d.style.auto_columns = from.auto_columns,
+        .AutoRows => d.style.auto_rows = from.auto_rows,
+        .ColumnStart => d.kept.column_start = kept.column_start,
+        .ColumnEnd => d.kept.column_end = kept.column_end,
+        .RowStart => d.kept.row_start = kept.row_start,
+        .RowEnd => d.kept.row_end = kept.row_end,
+        .FontFamily => d.style.text.families = from.text.families,
+        .FontSize => d.style.text.size = from.text.size,
+        .FontWeight => d.style.text.weight = from.text.weight,
+        .FontStyle => d.style.text.italic = from.text.italic,
+        .LetterSpacing => d.style.text.letter_spacing = from.text.letter_spacing,
+        .LineHeight => {
+            d.style.text.line_height = from.text.line_height
+            d.kept.line_factor = kept.line_factor
+        }
+        .TextTransform => d.style.text.transform = from.text.transform,
+        .Color => d.style.color = from.color,
+        .TextAlign => d.style.align = from.align,
+        .WhiteSpace => d.style.white_space = from.white_space,
+        .WordBreak => d.kept.word_break = kept.word_break,
+        .OverflowWrap => d.kept.break_anywhere = kept.break_anywhere,
+        .TextOverflow => d.style.ellipsis = from.ellipsis,
+        .LineClamp => d.style.line_clamp = from.line_clamp,
+        .BoxOrient => d.kept.vertical = kept.vertical,
+        .Decoration => d.style.decoration = from.decoration,
+        .BackgroundColor => d.style.background = from.background,
+        .BackgroundImage => {
+            let items: u64 = 0
+            for gradient in from.gradients {
+                items += match gradient { .Linear { stops, .. } => stops.len(), .Radial { stops, .. } => stops.len() }
+            }
+            d.style.gradients = if shared.admit(items) { from.gradients.clone() } else { [] }
+        }
+        .BoxShadow => d.style.shadows = if shared.admit(from.shadows.len()) { from.shadows.clone() } else { [] },
+        .Opacity => d.style.opacity = from.opacity,
+        .ObjectFit => d.style.fit = from.fit,
+    }
+}
+
+/// Where `start / end` puts an item in a grid whose parent has `tracks` explicit tracks.
+priv fn placement(start: Line, end: Line, tracks: u32) -> Placement {
+    let (from, span): (i32, i32) = match (start, end) {
+        (.At(a), .At(b)) => {
+            let first = a
+            let last = b
+            if (a < 0) != (b < 0) {
+                // Only the number of tracks can relate a line counted from the end to one that isn't.
+                let lines = tracks.to_i32() + 2
+                if a < 0 { first = a + lines } else { last = b + lines }
+                first = std.num.max<i32>(first, 1)
+                last = std.num.max<i32>(last, 1)
+            }
+            if first == last { (first, 1) } else if first < last { (first, last - first) } else { (last, first - last) }
+        }
+        (.At(a), .Span(n)) => (a, n.to_i32()),
+        (.At(a), .Auto) => (a, 1),
+        (.Span(n), .At(b)) => before(b, n.to_i32()),
+        (.Auto, .At(b)) => before(b, 1),
+        (.Span(n), _) => (0, n.to_i32()),
+        (.Auto, .Span(n)) => (0, n.to_i32()),
+        (.Auto, .Auto) => (0, 1),
+    }
+    Placement { start: std.num.max<i32>(from, -MAX_LINE), span: std.num.min<i32>(span, MAX_LINE).to_u32() }
+}
+
+/// The start and span of an item that ends at line `end`. Tracks before the first line don't exist.
+priv fn before(end: i32, span: i32) -> (i32, i32) {
+    if end > 0 && end - span < 1 { (1, std.num.max<i32>(end - 1, 1)) } else { (end - span, span) }
+}
+
+/// Settles what depends on more than one property, or on the parent's layout.
+priv fn finish(mut d: Draft, parent: Option<view Style>) {
+    let text_size = d.style.text.size
+    if d.kept.line_factor >= 0.0 { d.style.text.line_height = d.kept.line_factor * text_size }
+    for side in SIDES {
+        if !d.kept.drawn.at(side) { d.style.border.put(side, 0.0) }
+    }
+    d.style.clip = d.kept.clip_x || d.kept.clip_y
+    d.style.word_break = if d.kept.word_break == base.WordBreak.All { .All } else if d.kept.break_anywhere { .Anywhere } else { d.kept.word_break }
+    if d.kept.webkit_box { d.style.display = if d.kept.vertical { .LineClamp } else { .Flex } }
+    let columns: u32 = 0
+    let rows: u32 = 0
+    let is_item = true
+    if parent is .Some(p) {
+        columns = p.columns.len().to_u32()
+        rows = p.rows.len().to_u32()
+        is_item = p.display is .Flex | .Grid
+    }
+    d.style.column = placement(d.kept.column_start, d.kept.column_end, columns)
+    d.style.row = placement(d.kept.row_start, d.kept.row_end, rows)
+    if (is_item || d.style.position == Position.Absolute) && d.style.display is .Inline | .InlineBlock { d.style.display = .Block }
+}
+
+/// Marks an index into the inline declarations, not the sheet's.
+priv const INLINE: u32 = 0x8000_0000
+priv const NOT_SET: u32 = std.u32.MAX
+
+/// The winning declaration of each property of the node at hand.
+priv struct Winners { by_slot: Vec<u32>, props: Vec<Prop> }
+
+priv fn Winners.offer(mut w: Winners, declarations: Declarations, range: Span, important: bool, mark: u32) {
+    for i in range.from..range.to {
+        let declaration = declarations.list[i]
+        if declaration.important != important { continue }
+        let at = slot(declaration.prop)
+        if w.by_slot[at] == NOT_SET { w.props.push(declaration.prop) }
+        w.by_slot[at] = i | mark
+    }
+}
+
+priv fn Winners.clear(mut w: Winners) {
+    for prop in w.props { w.by_slot[slot(prop)] = NOT_SET }
+    w.props.clear()
+}
+
+/// Lists of the node at hand, kept to reuse their memory.
+priv struct Scratch {
+    /// The `style` attribute.
+    inline: Tokens
+    inline_values: Declarations
+    /// Declarations with `var()` after replacing it, and where those of each [[Raw]] are.
+    expanded: Tokens
+    expanded_values: Vec<Declaration>
+    done: Vec<(u32, Span)>
+    /// Author origin, specificity and index of each selector that matches: sorts into cascade order.
+    matches: Vec<u64>
+    own: Vec<Own>
+    winners: Winners
+    spare: Tokens
+}
+
+priv const AUTHOR: u64 = 1 << 62
+
+priv fn cascade(s: Sheet, tree: Tree, viewport: base.Size) -> Styles {
+    let count = tree.nodes.len()
+    let of: Vec<Style> = Vec.with_capacity(count)
+    let kept: Vec<Kept> = Vec.with_capacity(count)
+    let facts = Facts.of(tree)
+    let active: Vec<bool> = []
+    for media in s.medias {
+        let holds = media.parent == NO_MEDIA || active[media.parent]
+        let any = media.queries.from == media.queries.to
+        for i in media.queries.from..media.queries.to { any = any || s.queries[i].holds(viewport) }
+        active.push(holds && any)
+    }
+    let shared = Shared { families: [[]], known: [], items: 0 }
+    let variables = Variables.new()
+    let scratch = Scratch {
+        inline: Tokens.new(), inline_values: Declarations.new(), expanded: Tokens.new(), expanded_values: [], done: [], matches: [],
+        own: [], winners: Winners { by_slot: Vec.filled(PROP_COUNT, NOT_SET), props: [] }, spare: Tokens.new(),
+    }
+    let defaults = initial()
+    let context = Context {
+        em: 16.0, rem: 16.0, vw: bounded(viewport.w.to_f64() / 100.0, MAX_LENGTH), vh: bounded(viewport.h.to_f64() / 100.0, MAX_LENGTH), color: base.BLACK,
+    }
+    for i in 0..count {
+        let node = tree.nodes[i]
+        let has_parent = node.parent < i
+        let d = initial()
+        if has_parent { inherit(mut d, of[node.parent], kept[node.parent]) }
+        if node.kind == Kind.Element {
+            collect_matches(s, active, facts, i.to_u32(), mut scratch.matches)
+            scratch.inline.clear()
+            scratch.inline_values.clear()
+            if node.style.end > node.style.start {
+                let block = scratch.inline.scan(tree.of(node.style))
+                let ignored: Vec<str> = []
+                read_declarations(scratch.inline, block, mut scratch.inline_values, mut ignored, 0)
+            }
+            rank(s, mut scratch)
+            d.kept.variables = variables.declare(mut scratch.own, s.tokens, scratch.inline, d.kept.variables, mut scratch.spare)
+
+            context.em = d.style.text.size
+            context.color = d.style.color
+            let style = of.get_view(node.parent.to_u64())
+            let from: view Style = style ?? defaults.style
+            let from_kept = if has_parent { kept[node.parent] } else { defaults.kept }
+            // Other lengths are relative to the font size, other colors to `color`.
+            compute(mut d, .FontSize, s, mut scratch, variables, context, from, from_kept, defaults, mut shared)
+            context.em = d.style.text.size
+            if !has_parent { context.rem = context.em }
+            compute(mut d, .Color, s, mut scratch, variables, context, from, from_kept, defaults, mut shared)
+            context.color = d.style.color
+            d.style.border_color = Edges.all(d.style.color)
+            for k in 0..scratch.winners.props.len() {
+                let prop = scratch.winners.props[k]
+                if prop is .FontSize | .Color { continue }
+                compute(mut d, prop, s, mut scratch, variables, context, from, from_kept, defaults, mut shared)
+            }
+            scratch.winners.clear()
+            finish(mut d, style)
+        } else {
+            d.style.border = Edges.all(0.0f32)
+        }
+        kept.push(d.kept)
+        of.push(d.style)
+    }
+    Styles { of: move of, families: shared.families }
+}
+
+/// Fills `matches` with the selectors that match `node`, in cascade order.
+priv fn collect_matches(s: Sheet, active: Vec<bool>, facts: Facts, node: u32, mut matches: Vec<u64>) {
+    matches.clear()
+    let fact = facts.nodes[node]
+    collect_bucket(s, s.index.anywhere, active, facts, node, mut matches)
+    collect_bucket(s, s.index.head(fact.tag ^ TAG_KEY), active, facts, node, mut matches)
+    if fact.id != 0 { collect_bucket(s, s.index.head(fact.id ^ ID_KEY), active, facts, node, mut matches) }
+    for i in fact.classes.from..fact.classes.to { collect_bucket(s, s.index.head(facts.classes[i]), active, facts, node, mut matches) }
+    matches.sort()
+}
+
+priv fn collect_bucket(s: Sheet, head: u32, active: Vec<bool>, facts: Facts, node: u32, mut matches: Vec<u64>) {
+    let at = head
+    while at != NO_NODE {
+        let selector = s.list[at]
+        let rule = s.rules[selector.rule]
+        if (rule.media == NO_MEDIA || active[rule.media]) && s.selectors.matches(selector, facts, node) {
+            matches.push((if rule.author { AUTHOR } else { 0 }) | (selector.specificity.to_u64() << 32) | at.to_u64())
+        }
+        at = selector.next
+    }
+}
+
+priv fn offer_customs(mut own: Vec<Own>, declarations: Declarations, range: Span, important: bool, inline: bool) {
+    for i in range.from..range.to {
+        let custom = declarations.customs[i]
+        if custom.important == important {
+            own.push(Own { name: custom.name, rank: own.len().to_u32(), inline, span: custom.span, has_var: custom.has_var })
+        }
+    }
+}
+
+/// Goes through the matching rules and the `style` attribute from the weakest to the strongest.
+priv fn rank(s: Sheet, mut scratch: Scratch) {
+    scratch.own.clear()
+    scratch.expanded.clear()
+    scratch.expanded_values.clear()
+    scratch.done.clear()
+    let inline = Span { from: 0, to: scratch.inline_values.list.len().to_u32() }
+    let inline_customs = Span { from: 0, to: scratch.inline_values.customs.len().to_u32() }
+    for important in [false, true] {
+        for key in scratch.matches {
+            let rule = s.rules[s.list[key & 0xFFFF_FFFF].rule]
+            if important && !rule.important { continue }
+            scratch.winners.offer(s.declarations, rule.list, important, 0)
+            offer_customs(mut scratch.own, s.declarations, rule.customs, important, false)
+        }
+        scratch.winners.offer(scratch.inline_values, inline, important, INLINE)
+        offer_customs(mut scratch.own, scratch.inline_values, inline_customs, important, true)
+    }
+}
+
+/// Sets `prop` to its winning value, if there is any.
+priv fn compute(mut d: Draft, prop: Prop, s: Sheet, mut scratch: Scratch, variables: Variables, context: Context, parent: Style, parent_kept: Kept, defaults: Draft, mut shared: Shared) {
+    let winner = scratch.winners.by_slot[slot(prop)]
+    if winner == NOT_SET { return }
+    let is_inline = (winner & INLINE) != 0
+    let at = winner & ~INLINE
+    let value = if is_inline { scratch.inline_values.list[at].value } else { s.declarations.list[at].value }
+    let is_expanded = value is .Pending(_)
+    if value is .Pending(raw) { value = expand_raw(s, mut scratch, raw, is_inline, prop, variables, d.kept.variables, context) }
+    match value {
+        .Inherit => take(mut d, prop, parent, parent_kept, mut shared),
+        .Initial => {
+            take(mut d, prop, defaults.style, defaults.kept, mut shared)
+            if prop is .BorderColor(side) { d.style.border_color.put(side, context.color) }
+        }
+        _ => if is_expanded {
+            set(mut d, prop, value, scratch.expanded, context, mut shared, false)
+        } else if is_inline {
+            set(mut d, prop, value, scratch.inline, context, mut shared, false)
+        } else {
+            set(mut d, prop, value, s.tokens, context, mut shared, true)
+        },
+    }
+}
+
+/// Replaces `var()` in a declaration, parses the result, and returns the value for `prop`. A
+/// declaration that turns out invalid acts as `unset`: what it overrode is already gone.
+priv fn expand_raw(s: Sheet, mut scratch: Scratch, raw: u32, is_inline: bool, prop: Prop, variables: Variables, head: u32, context: Context) -> Value {
+    let id = if is_inline { raw | INLINE } else { raw }
+    let known: Option<Span> = .None
+    // A shorthand gives several properties; read it once.
+    for (other, span) in scratch.done {
+        if other == id { known = .Some(span) }
+    }
+    if known is .None {
+        let from = scratch.expanded_values.len().to_u32()
+        let start = scratch.expanded.list.len()
+        let source = if is_inline { scratch.inline_values.raws[raw] } else { s.declarations.raws[raw] }
+        scratch.spare.clear()
+        let good = if is_inline {
+            expand(scratch.inline, source.span, variables, head, mut scratch.spare, 0)
+        } else {
+            expand(s.tokens, source.span, variables, head, mut scratch.spare, 0)
+        }
+        if good {
+            copy_tokens(scratch.spare, Span { from: 0, to: scratch.spare.list.len().to_u32() }, mut scratch.expanded)
+            scratch.expanded.pair(start, 0)
+            let p = Parser.new(scratch.expanded, Span { from: start.to_u32(), to: scratch.expanded.list.len().to_u32() }, context)
+            good = (try p.declaration(source.target, false, mut scratch.expanded_values)) is .Ok(_)
+        }
+        let span = Span { from, to: if good { scratch.expanded_values.len().to_u32() } else { from } }
+        scratch.done.push((id, span))
+        known = .Some(span)
+    }
+    if known is .Some(span) {
+        for i in span.from..span.to {
+            if scratch.expanded_values[i].prop == prop { return scratch.expanded_values[i].value }
+        }
+    }
+    if is_inherited(prop) { .Inherit } else { .Initial }
+}

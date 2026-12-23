@@ -1,0 +1,378 @@
+/// The properties [[Style]] can hold, and the names that set them.
+namespace css
+
+@derive(Copy, Eq, Show)
+priv enum Side { Top, Right, Bottom, Left }
+
+priv const SIDES: [Side; 4] = [.Top, .Right, .Bottom, .Left]
+
+@inline
+priv fn side_index(s: Side) -> u64 {
+    match s { .Top => 0, .Right => 1, .Bottom => 2, .Left => 3 }
+}
+
+/// The value on one side.
+pub fn Edges.at<T: std.Copy>(e: Edges<T>, side: Side) -> T {
+    match side { .Top => e.top, .Right => e.right, .Bottom => e.bottom, .Left => e.left }
+}
+
+/// Replaces the value on one side.
+pub fn Edges.put<T: std.Copy>(mut e: Edges<T>, side: Side, value: T) {
+    match side {
+        .Top => e.top = value,
+        .Right => e.right = value,
+        .Bottom => e.bottom = value,
+        .Left => e.left = value,
+    }
+}
+
+/// `value` on every side.
+pub fn Edges.all<T: std.Copy>(value: T) -> Edges<T> { Edges { top: value, right: value, bottom: value, left: value } }
+
+/// A property that isn't a shorthand. A [[Side]] of `.Radius` is the corner at that place in
+/// [[Style.radius]].
+@derive(Copy, Eq, Show)
+priv enum Prop {
+    Display, Position, Inset(Side), Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio, BoxSizing,
+    Margin(Side), Padding(Side), BorderWidth(Side), BorderStyle(Side), BorderColor(Side), Radius(Side), OverflowX, OverflowY,
+    Direction, Wrap, Grow, Shrink, Basis, AlignItems, AlignSelf, AlignContent, JustifyContent, JustifyItems, JustifySelf,
+    Order, RowGap, ColumnGap, Columns, Rows, AutoColumns, AutoRows, ColumnStart, ColumnEnd, RowStart, RowEnd,
+    FontFamily, FontSize, FontWeight, FontStyle, LetterSpacing, LineHeight, TextTransform, Color, TextAlign, WhiteSpace,
+    WordBreak, OverflowWrap, TextOverflow, LineClamp, BoxOrient, Decoration, BackgroundColor, BackgroundImage, BoxShadow,
+    Opacity, ObjectFit,
+}
+
+priv const PROP_COUNT: u64 = 83
+
+/// A distinct index below [[PROP_COUNT]].
+priv fn slot(p: Prop) -> u64 {
+    match p {
+        .Inset(s) => side_index(s),
+        .Margin(s) => 4 + side_index(s),
+        .Padding(s) => 8 + side_index(s),
+        .BorderWidth(s) => 12 + side_index(s),
+        .BorderStyle(s) => 16 + side_index(s),
+        .BorderColor(s) => 20 + side_index(s),
+        .Radius(s) => 24 + side_index(s),
+        .Display => 28,
+        .Position => 29,
+        .Width => 30,
+        .Height => 31,
+        .MinWidth => 32,
+        .MinHeight => 33,
+        .MaxWidth => 34,
+        .MaxHeight => 35,
+        .AspectRatio => 36,
+        .BoxSizing => 37,
+        .OverflowX => 38,
+        .OverflowY => 39,
+        .Direction => 40,
+        .Wrap => 41,
+        .Grow => 42,
+        .Shrink => 43,
+        .Basis => 44,
+        .AlignItems => 45,
+        .AlignSelf => 46,
+        .AlignContent => 47,
+        .JustifyContent => 48,
+        .JustifyItems => 49,
+        .JustifySelf => 50,
+        .Order => 51,
+        .RowGap => 52,
+        .ColumnGap => 53,
+        .Columns => 54,
+        .Rows => 55,
+        .AutoColumns => 56,
+        .AutoRows => 57,
+        .ColumnStart => 58,
+        .ColumnEnd => 59,
+        .RowStart => 60,
+        .RowEnd => 61,
+        .FontFamily => 62,
+        .FontSize => 63,
+        .FontWeight => 64,
+        .FontStyle => 65,
+        .LetterSpacing => 66,
+        .LineHeight => 67,
+        .TextTransform => 68,
+        .Color => 69,
+        .TextAlign => 70,
+        .WhiteSpace => 71,
+        .WordBreak => 72,
+        .OverflowWrap => 73,
+        .TextOverflow => 74,
+        .LineClamp => 75,
+        .BoxOrient => 76,
+        .Decoration => 77,
+        .BackgroundColor => 78,
+        .BackgroundImage => 79,
+        .BoxShadow => 80,
+        .Opacity => 81,
+        .ObjectFit => 82,
+    }
+}
+
+priv fn is_inherited(p: Prop) -> bool {
+    p is .FontFamily | .FontSize | .FontWeight | .FontStyle | .LetterSpacing | .LineHeight | .TextTransform | .Color | .TextAlign |
+        .WhiteSpace | .WordBreak | .OverflowWrap
+}
+
+/// What a property name sets, and by which grammar.
+@derive(Copy, Eq, Show)
+priv enum Target {
+    One(Prop)
+    /// One to four values for the sides; the payload is the top one.
+    Sides(Prop)
+    /// A second value defaults to the first.
+    Pair(Prop, Prop)
+    /// `start / end`, for grid lines.
+    Lines(Prop, Prop)
+    GridArea, GridTemplate, Border, BorderSide(Side), Flex, FlexFlow, Font, Background,
+    /// Says how a background image is placed. Gradients always fill their box, so only values that
+    /// don't change that are accepted.
+    Placement, BackgroundSize
+    /// `grid-auto-flow`: only `row` is supported.
+    AutoFlow
+}
+
+/// The same property for another side.
+priv fn on_side(p: Prop, side: Side) -> Prop {
+    match p {
+        .Inset(_) => .Inset(side),
+        .Margin(_) => .Margin(side),
+        .Padding(_) => .Padding(side),
+        .BorderWidth(_) => .BorderWidth(side),
+        .BorderStyle(_) => .BorderStyle(side),
+        .BorderColor(_) => .BorderColor(side),
+        .Radius(_) => .Radius(side),
+        _ => p,
+    }
+}
+
+/// The longhands a name sets.
+priv fn longhands(t: Target) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    match t {
+        .One(p) => out.push(p),
+        .Sides(p) => for s in SIDES { out.push(on_side(p, s)) },
+        .Pair(a, b) => {
+            out.push(a)
+            out.push(b)
+        }
+        .Lines(a, b) => {
+            out.push(a)
+            out.push(b)
+        }
+        .GridArea => for p in GRID_AREA { out.push(p) },
+        .GridTemplate => {
+            out.push(.Rows)
+            out.push(.Columns)
+        }
+        .Border => for s in SIDES { push_border(mut out, s) },
+        .BorderSide(s) => push_border(mut out, s),
+        .Flex => {
+            out.push(.Grow)
+            out.push(.Shrink)
+            out.push(.Basis)
+        }
+        .FlexFlow => {
+            out.push(.Direction)
+            out.push(.Wrap)
+        }
+        .Font => {
+            out.push(.FontStyle)
+            out.push(.FontWeight)
+            out.push(.FontSize)
+            out.push(.LineHeight)
+            out.push(.FontFamily)
+        }
+        .Background => {
+            out.push(.BackgroundColor)
+            out.push(.BackgroundImage)
+        }
+        .Placement => {}
+        .BackgroundSize => {}
+        .AutoFlow => {}
+    }
+    out
+}
+
+priv const GRID_AREA: [Prop; 4] = [.RowStart, .ColumnStart, .RowEnd, .ColumnEnd]
+
+priv fn push_border(mut out: Vec<Prop>, side: Side) {
+    out.push(.BorderWidth(side))
+    out.push(.BorderStyle(side))
+    out.push(.BorderColor(side))
+}
+
+priv fn find_property(name: [u8]) -> Option<Target> {
+    let low: u64 = 0
+    let high: u64 = PROPERTIES.len()
+    while low < high {
+        let mid = (low + high) / 2
+        match compare_word(name, PROPERTIES[mid].0) {
+            .Equal => return .Some(PROPERTIES[mid].1),
+            .Less => high = mid,
+            .Greater => low = mid + 1,
+        }
+    }
+    .None
+}
+
+/// In alphabetical order, for [[find_property]]. Text runs left to right and top to bottom, so the
+/// flow-relative names are aliases.
+priv const PROPERTIES: [(str, Target); 153] = [
+    ("-webkit-box-orient", .One(.BoxOrient)),
+    ("-webkit-line-clamp", .One(.LineClamp)),
+    ("align-content", .One(.AlignContent)),
+    ("align-items", .One(.AlignItems)),
+    ("align-self", .One(.AlignSelf)),
+    ("aspect-ratio", .One(.AspectRatio)),
+    ("background", .Background),
+    ("background-attachment", .Placement),
+    ("background-clip", .Placement),
+    ("background-color", .One(.BackgroundColor)),
+    ("background-image", .One(.BackgroundImage)),
+    ("background-origin", .Placement),
+    ("background-position", .Placement),
+    ("background-repeat", .Placement),
+    ("background-size", .BackgroundSize),
+    ("block-size", .One(.Height)),
+    ("border", .Border),
+    ("border-block-end", .BorderSide(.Bottom)),
+    ("border-block-start", .BorderSide(.Top)),
+    ("border-bottom", .BorderSide(.Bottom)),
+    ("border-bottom-color", .One(.BorderColor(.Bottom))),
+    ("border-bottom-left-radius", .One(.Radius(.Left))),
+    ("border-bottom-right-radius", .One(.Radius(.Bottom))),
+    ("border-bottom-style", .One(.BorderStyle(.Bottom))),
+    ("border-bottom-width", .One(.BorderWidth(.Bottom))),
+    ("border-color", .Sides(.BorderColor(.Top))),
+    ("border-end-end-radius", .One(.Radius(.Bottom))),
+    ("border-end-start-radius", .One(.Radius(.Left))),
+    ("border-inline-end", .BorderSide(.Right)),
+    ("border-inline-start", .BorderSide(.Left)),
+    ("border-left", .BorderSide(.Left)),
+    ("border-left-color", .One(.BorderColor(.Left))),
+    ("border-left-style", .One(.BorderStyle(.Left))),
+    ("border-left-width", .One(.BorderWidth(.Left))),
+    ("border-radius", .Sides(.Radius(.Top))),
+    ("border-right", .BorderSide(.Right)),
+    ("border-right-color", .One(.BorderColor(.Right))),
+    ("border-right-style", .One(.BorderStyle(.Right))),
+    ("border-right-width", .One(.BorderWidth(.Right))),
+    ("border-start-end-radius", .One(.Radius(.Right))),
+    ("border-start-start-radius", .One(.Radius(.Top))),
+    ("border-style", .Sides(.BorderStyle(.Top))),
+    ("border-top", .BorderSide(.Top)),
+    ("border-top-color", .One(.BorderColor(.Top))),
+    ("border-top-left-radius", .One(.Radius(.Top))),
+    ("border-top-right-radius", .One(.Radius(.Right))),
+    ("border-top-style", .One(.BorderStyle(.Top))),
+    ("border-top-width", .One(.BorderWidth(.Top))),
+    ("border-width", .Sides(.BorderWidth(.Top))),
+    ("bottom", .One(.Inset(.Bottom))),
+    ("box-shadow", .One(.BoxShadow)),
+    ("box-sizing", .One(.BoxSizing)),
+    ("color", .One(.Color)),
+    ("column-gap", .One(.ColumnGap)),
+    ("display", .One(.Display)),
+    ("flex", .Flex),
+    ("flex-basis", .One(.Basis)),
+    ("flex-direction", .One(.Direction)),
+    ("flex-flow", .FlexFlow),
+    ("flex-grow", .One(.Grow)),
+    ("flex-shrink", .One(.Shrink)),
+    ("flex-wrap", .One(.Wrap)),
+    ("font", .Font),
+    ("font-family", .One(.FontFamily)),
+    ("font-size", .One(.FontSize)),
+    ("font-style", .One(.FontStyle)),
+    ("font-weight", .One(.FontWeight)),
+    ("gap", .Pair(.RowGap, .ColumnGap)),
+    ("grid-area", .GridArea),
+    ("grid-auto-columns", .One(.AutoColumns)),
+    ("grid-auto-flow", .AutoFlow),
+    ("grid-auto-rows", .One(.AutoRows)),
+    ("grid-column", .Lines(.ColumnStart, .ColumnEnd)),
+    ("grid-column-end", .One(.ColumnEnd)),
+    ("grid-column-gap", .One(.ColumnGap)),
+    ("grid-column-start", .One(.ColumnStart)),
+    ("grid-gap", .Pair(.RowGap, .ColumnGap)),
+    ("grid-row", .Lines(.RowStart, .RowEnd)),
+    ("grid-row-end", .One(.RowEnd)),
+    ("grid-row-gap", .One(.RowGap)),
+    ("grid-row-start", .One(.RowStart)),
+    ("grid-template", .GridTemplate),
+    ("grid-template-columns", .One(.Columns)),
+    ("grid-template-rows", .One(.Rows)),
+    ("height", .One(.Height)),
+    ("inline-size", .One(.Width)),
+    ("inset", .Sides(.Inset(.Top))),
+    ("inset-block", .Pair(.Inset(.Top), .Inset(.Bottom))),
+    ("inset-block-end", .One(.Inset(.Bottom))),
+    ("inset-block-start", .One(.Inset(.Top))),
+    ("inset-inline", .Pair(.Inset(.Left), .Inset(.Right))),
+    ("inset-inline-end", .One(.Inset(.Right))),
+    ("inset-inline-start", .One(.Inset(.Left))),
+    ("justify-content", .One(.JustifyContent)),
+    ("justify-items", .One(.JustifyItems)),
+    ("justify-self", .One(.JustifySelf)),
+    ("left", .One(.Inset(.Left))),
+    ("letter-spacing", .One(.LetterSpacing)),
+    ("line-clamp", .One(.LineClamp)),
+    ("line-height", .One(.LineHeight)),
+    ("margin", .Sides(.Margin(.Top))),
+    ("margin-block", .Pair(.Margin(.Top), .Margin(.Bottom))),
+    ("margin-block-end", .One(.Margin(.Bottom))),
+    ("margin-block-start", .One(.Margin(.Top))),
+    ("margin-bottom", .One(.Margin(.Bottom))),
+    ("margin-inline", .Pair(.Margin(.Left), .Margin(.Right))),
+    ("margin-inline-end", .One(.Margin(.Right))),
+    ("margin-inline-start", .One(.Margin(.Left))),
+    ("margin-left", .One(.Margin(.Left))),
+    ("margin-right", .One(.Margin(.Right))),
+    ("margin-top", .One(.Margin(.Top))),
+    ("max-block-size", .One(.MaxHeight)),
+    ("max-height", .One(.MaxHeight)),
+    ("max-inline-size", .One(.MaxWidth)),
+    ("max-width", .One(.MaxWidth)),
+    ("min-block-size", .One(.MinHeight)),
+    ("min-height", .One(.MinHeight)),
+    ("min-inline-size", .One(.MinWidth)),
+    ("min-width", .One(.MinWidth)),
+    ("object-fit", .One(.ObjectFit)),
+    ("opacity", .One(.Opacity)),
+    ("order", .One(.Order)),
+    ("overflow", .Pair(.OverflowX, .OverflowY)),
+    ("overflow-wrap", .One(.OverflowWrap)),
+    ("overflow-x", .One(.OverflowX)),
+    ("overflow-y", .One(.OverflowY)),
+    ("padding", .Sides(.Padding(.Top))),
+    ("padding-block", .Pair(.Padding(.Top), .Padding(.Bottom))),
+    ("padding-block-end", .One(.Padding(.Bottom))),
+    ("padding-block-start", .One(.Padding(.Top))),
+    ("padding-bottom", .One(.Padding(.Bottom))),
+    ("padding-inline", .Pair(.Padding(.Left), .Padding(.Right))),
+    ("padding-inline-end", .One(.Padding(.Right))),
+    ("padding-inline-start", .One(.Padding(.Left))),
+    ("padding-left", .One(.Padding(.Left))),
+    ("padding-right", .One(.Padding(.Right))),
+    ("padding-top", .One(.Padding(.Top))),
+    ("place-content", .Pair(.AlignContent, .JustifyContent)),
+    ("place-items", .Pair(.AlignItems, .JustifyItems)),
+    ("place-self", .Pair(.AlignSelf, .JustifySelf)),
+    ("position", .One(.Position)),
+    ("right", .One(.Inset(.Right))),
+    ("row-gap", .One(.RowGap)),
+    ("text-align", .One(.TextAlign)),
+    ("text-decoration", .One(.Decoration)),
+    ("text-decoration-line", .One(.Decoration)),
+    ("text-overflow", .One(.TextOverflow)),
+    ("text-transform", .One(.TextTransform)),
+    ("top", .One(.Inset(.Top))),
+    ("white-space", .One(.WhiteSpace)),
+    ("width", .One(.Width)),
+    ("word-break", .One(.WordBreak)),
+    ("word-wrap", .One(.OverflowWrap)),
+]

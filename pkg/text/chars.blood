@@ -1,0 +1,111 @@
+/// Character classes, and where a line may break (UAX #14, reduced to what cards need).
+namespace text
+
+/// Controls that a font never draws, whatever it says about them.
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c < 0xa0) }
+
+/// Characters that are invisible by themselves: joiners, variation selectors, direction marks.
+priv fn is_ignorable(c: u32) -> bool {
+    if c < 0xad { return false }
+    if c < 0x2000 {
+        return c == 0xad || c == 0x34f || c == 0x61c || c == 0x115f || c == 0x1160 || c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f)
+    }
+    if c < 0xfe00 { return (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0x3164 }
+    c <= 0xfe0f || c == 0xfeff || c == 0xffa0 || (c >= 0xfff0 && c <= 0xfff8) || (c >= 0x1bca0 && c <= 0x1bca3)
+        || (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// Spaces other than the ones CSS collapses. Fonts often lack them.
+priv fn is_wide_space(c: u32) -> bool { c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 }
+
+/// Hangul syllables and jamo.
+priv fn is_hangul(c: u32) -> bool { (c >= 0x1100 && c < 0x1200) || (c >= 0x3130 && c < 0x3190) || (c >= 0xa960 && c < 0xa980) || (c >= 0xac00 && c < 0xd800) }
+
+/// Ideographs, kana, Hangul, fullwidth forms and emoji: text without spaces that can break
+/// between any two characters.
+priv fn is_ideographic(c: u32) -> bool {
+    if c < 0x1100 { return false }
+    is_hangul(c) || (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe50)
+        || (c >= 0xff00 && c < 0xffe0) || (c >= 0x16fe0 && c < 0x18d00) || (c >= 0x1aff0 && c < 0x1b300)
+        || (c >= 0x1f000 && c < 0x1fc00) || (c >= 0x20000 && c < 0x3fffe)
+}
+
+/// Never separated from its neighbours.
+priv fn is_glue(c: u32) -> bool { c == 0xa0 || c == 0x2007 || c == 0x202f || c == 0x2011 || c == 0x2060 || c == 0xfeff || c == 0x200d }
+
+/// Must not start a line: closing brackets, stops, small kana and iteration marks.
+priv fn is_no_start(c: u32) -> bool {
+    if c < 0x80 {
+        return c == '!' || c == '"' || c == '%' || c == '\'' || c == ')' || c == ',' || c == '-' || c == '.' || c == '/' || c == ':' || c == ';' || c == '?' || c == ']' || c == '}'
+    }
+    if c < 0x3000 {
+        return c == 0xa2 || c == 0xad || c == 0xb0 || c == 0xbb || (c >= 0x2010 && c <= 0x2013) || c == 0x2019 || c == 0x201d || c == 0x203a
+            || (c >= 0x2024 && c <= 0x2026) || (c >= 0x2030 && c <= 0x2034) || c == 0x203c || c == 0x203d || (c >= 0x2047 && c <= 0x2049) || c == 0x2103
+            || (is_wide_space(c) && c != 0xa0)
+    }
+    if c < 0x3100 {
+        return c <= 0x3002 || c == 0x3005 || c == 0x301c
+            || c == 0x3009 || c == 0x300b || c == 0x300d || c == 0x300f || c == 0x3011 || c == 0x3015 || c == 0x3017 || c == 0x3019 || c == 0x301b || c == 0x301e || c == 0x301f
+            || c == 0x303b || is_small_kana(c)
+    }
+    if c < 0xff00 { return c >= 0x31f0 && c <= 0x31ff }
+    c == 0xff01 || c == 0xff05 || c == 0xff09 || c == 0xff0c || c == 0xff0e || c == 0xff1a || c == 0xff1b || c == 0xff1f || c == 0xff3d || c == 0xff5d
+        || c == 0xff60 || c == 0xff61 || (c >= 0xff63 && c <= 0xff65) || (c >= 0xff67 && c <= 0xff70) || c == 0xff9e || c == 0xff9f || c == 0xffe0
+}
+
+/// Small letters, and the marks that repeat or lengthen the one before, in both kana.
+priv fn is_small_kana(c: u32) -> bool {
+    if c >= 0x309b && c <= 0x309e { return true }
+    if c == 0x30a0 || (c >= 0x30fb && c <= 0x30fe) { return true }
+    let k = if c >= 0x30a0 { c - 0x60 } else { c }
+    k == 0x3041 || k == 0x3043 || k == 0x3045 || k == 0x3047 || k == 0x3049 || k == 0x3063 || k == 0x3083 || k == 0x3085 || k == 0x3087 || k == 0x308e || k == 0x3095 || k == 0x3096
+}
+
+/// Must not end a line: opening brackets, and currency signs before an amount.
+priv fn is_no_end(c: u32) -> bool {
+    if c < 0x80 { return c == '(' || c == '[' || c == '{' || c == '"' || c == '\'' || c == '$' }
+    if c < 0x3000 { return c == 0xa1 || c == 0xa3 || c == 0xa5 || c == 0xab || c == 0xbf || c == 0x2018 || c == 0x201a || c == 0x201c || c == 0x201e || c == 0x2039 || c == 0x20ac }
+    if c < 0xff00 { return c == 0x3008 || c == 0x300a || c == 0x300c || c == 0x300e || c == 0x3010 || c == 0x3014 || c == 0x3016 || c == 0x3018 || c == 0x301a || c == 0x301d }
+    c == 0xff04 || c == 0xff08 || c == 0xff3b || c == 0xff5b || c == 0xff5f || c == 0xff62 || c == 0xffe1 || c == 0xffe5
+}
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xaa && std.text.is_alphabetic(std.text.Char(c))) }
+
+/// Whether a line may break between `p` and `c`, the first characters of two adjacent clusters;
+/// `before` is the one before `p`, 0 at the start. `all` is `word-break: break-all`.
+priv fn breaks_between(before: u32, p: u32, c: u32, all: bool) -> bool {
+    if c == ' ' || c == '\t' || c == '\n' || c == 0x200b { return false }
+    if p == 0x200b || p == '\t' { return true }
+    if p == ' ' { return c != 0x2060 && c != 0xfeff }
+    if is_glue(p) || is_glue(c) { return false }
+    if is_no_start(c) || is_no_end(p) { return false }
+    if p == 0xad { return true }
+    // An em dash is a chance to break on both sides, but two of them are one long dash.
+    if p == 0x2014 || c == 0x2014 { return p != c }
+    if p == 0x2010 || p == 0x2012 || p == 0x2013 || (is_wide_space(p)) { return true }
+    // "ABC-123" can break, "-5" is a number.
+    if p == '-' { return !is_digit(c) || is_digit(before) || is_letter(before) }
+    all || p == '?' || is_ideographic(p) || is_ideographic(c)
+}
+
+/// Whether a line break in the source between `p` and `c` is not a space: Chinese and Japanese
+/// are written without them.
+priv fn joins_lines(p: u32, c: u32) -> bool {
+    p == 0x200b || c == 0x200b || (is_ideographic(p) && is_ideographic(c) && !is_hangul(p) && !is_hangul(c))
+}
+
+/// Whether `text` has right-to-left characters or controls, which this package can't lay out.
+pub fn needs_bidi(text: [u8]) -> bool {
+    // Every such character starts with a byte from 0xD6 on.
+    let possible = for b in text {
+        if b >= 0xd6 { break true }
+    } else { false }
+    if !possible { return false }
+    let s = std.text.from_utf8_lossy(text)
+    for c in s.chars() {
+        if (c >= 0x590 && c < 0x900) || c == 0x200f || c == 0x202b || c == 0x202e || c == 0x2067 { return true }
+        if (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xfeff) || (c >= 0x10800 && c < 0x11000) || (c >= 0x1e800 && c < 0x1f000) { return true }
+    }
+    false
+}

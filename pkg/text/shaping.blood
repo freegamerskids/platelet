@@ -1,0 +1,354 @@
+/// The part of a paragraph that doesn't depend on its width: fonts, glyphs and advances.
+namespace text
+
+/// [[Paragraph.flags]]: a cluster starts here, so lines can be cut before this character.
+priv const START: u8 = 1
+/// The character went to the font, and a glyph came back for it.
+priv const SHAPED: u8 = 2
+priv const DRAWN: u8 = 4
+priv const TAB: u8 = 8
+
+priv const ZWNJ: u32 = 0x200c
+priv const ZWJ: u32 = 0x200d
+priv const ELLIPSIS: u32 = 0x2026
+priv const HYPHEN: u32 = 0x2010
+priv const SOFT_HYPHEN: u32 = 0xad
+
+/// Room above and below the baseline.
+@derive(Copy)
+priv struct Extent { above: f32, below: f32 }
+
+/// A face at a weight.
+priv struct Instance { face: u32, weight: f32, coords: font.Coords, metrics: font.Metrics }
+
+/// What a [[base.TextStyle]] comes down to. Styles are few, so they are found by scanning.
+@derive(Copy)
+priv struct Look { style: base.TextStyle, chain: u64, primary: u32, extent: Extent }
+
+/// The fonts and styles seen while making one paragraph.
+pub struct Book { chains: Vec<Chain>, instances: Vec<Instance>, looks: Vec<Look> }
+
+/// A glyph in pixels, `x` from the start of its character, `y` down.
+@derive(Copy)
+priv struct Shaped { glyph: u32, char: u32, x: f32, y: f32 }
+
+/// Characters with one face, style and node.
+@derive(Copy)
+priv struct Item {
+    start: u32
+    end: u32
+    face: u32
+    look: u32
+    node: u32
+    size: f32
+    weight: f32
+    spacing: f32
+    /// Advance of a space, for tab stops.
+    space: f32
+    extent: Extent
+    /// Indexes into [[Paragraph.tails]].
+    ellipsis: u32
+    hyphen: u32
+}
+
+/// What a cut line ends with: an ellipsis or a hyphen.
+priv struct Tail { look: u32, wanted: u32, char: u32, face: u32, width: f32, glyphs: Vec<Placed> }
+
+/// The box of a font on a line, by Chrome's rounding: whole ascent, descent and line gap, and
+/// half the leading above rounded down.
+priv fn extent_of(m: font.Metrics, size: f32, line_height: f32) -> Extent {
+    let scale = scale_of(m, size)
+    let ascent = (m.ascent * scale).round()
+    let descent = (0.0 - m.descent * scale).round()
+    let height = if line_height >= 0.0 { line_height } else { ascent + descent + (m.line_gap * scale).round() }
+    let above = ascent + ((height - ascent - descent) / 2.0).floor()
+    Extent { above, below: height - above }
+}
+
+priv fn scale_of(m: font.Metrics, size: f32) -> f32 { if m.units_per_em > 0.0 { size / m.units_per_em } else { 0.0 } }
+
+priv fn union(a: Extent, b: Extent) -> Extent { Extent { above: std.f32.max(a.above, b.above), below: std.f32.max(a.below, b.below) } }
+
+pub fn Book.instance(mut b: Book, fonts: Fonts, face: u32, weight: f32) -> u64 {
+    for i in 0..b.instances.len() {
+        if b.instances[i].face == face && b.instances[i].weight == weight { return i }
+    }
+    let coords = fonts.faces[face].font.coords(weight)
+    let metrics = fonts.faces[face].font.metrics(coords)
+    b.instances.push(Instance { face, weight, coords: move coords, metrics })
+    b.instances.len() - 1
+}
+
+pub fn Book.look(mut b: Book, fonts: Fonts, families: [Vec<str>], raw: base.TextStyle) -> u64 {
+    // Sizes are limited like Chrome's, which also keeps every sum finite.
+    let style = base.TextStyle {
+        size: clean(raw.size, 0.0, 10_000.0), weight: clean(raw.weight, 1.0, 1000.0),
+        letter_spacing: if std.f32.is_nan(raw.letter_spacing) { 0.0 } else { clean(raw.letter_spacing, -10_000.0, 10_000.0) },
+        line_height: if raw.line_height >= 0.0 { std.f32.min(raw.line_height, 1_000_000.0) } else { -1.0 },
+        ..raw
+    }
+    for i in 0..b.looks.len() {
+        if b.looks[i].style == style { return i }
+    }
+    let chain: u64 = 0
+    while chain < b.chains.len() && !(b.chains[chain].families == style.families && b.chains[chain].weight == style.weight && b.chains[chain].italic == style.italic) { chain += 1 }
+    if chain == b.chains.len() {
+        let names: [str] = if style.families < families.len() { families[style.families].view_of() } else { [] }
+        b.chains.push(Chain.new(fonts, names, style.families, style.weight, style.italic))
+    }
+    let primary = b.chains[chain].primary(fonts)
+    let extent = if primary == NONE {
+        Extent { above: 0.0, below: std.f32.max(style.line_height, 0.0) }
+    } else {
+        extent_of(b.instances[b.instance(fonts, primary, style.weight)].metrics, style.size, style.line_height)
+    }
+    b.looks.push(Look { style, chain, primary, extent })
+    b.looks.len() - 1
+}
+
+/// Marks where each grapheme cluster starts.
+priv fn clusters(chars: [u32]) -> Vec<u8> {
+    let flags: Vec<u8> = Vec.filled(chars.len(), START)
+    // Without combining marks every character is one.
+    let simple = for c in chars {
+        if c >= 0x300 { break false }
+    } else { true }
+    if simple { return flags }
+    let s = std.text.with_capacity(chars.len() * 3)
+    for c in chars { s.push_scalar(c) }
+    let at: u64 = 0
+    let next: u64 = 0
+    for i in 0..chars.len() {
+        if at == next { next = s.next_grapheme(at) } else { flags[i] = 0 }
+        let c = chars[i]
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+    }
+    flags
+}
+
+/// The first character after `i` that starts a cluster, or the end.
+priv fn next_start(flags: [u8], i: u64) -> u64 {
+    let k = i + 1
+    while k < flags.len() && flags[k] & START == 0 { k += 1 }
+    k
+}
+
+/// Finds the face of each cluster and joins neighbours that are drawn alike.
+pub fn Paragraph.itemize(mut p: Paragraph, source: Source, spans: [Span], fonts: Fonts, families: [Vec<str>], mut book: Book) {
+    let n = source.chars.len()
+    let i: u64 = 0
+    // Of the current span and item.
+    let span = NONE
+    let look: u64 = 0
+    while i < n {
+        let end = next_start(p.flags, i)
+        if source.span[i] != span {
+            span = source.span[i]
+            look = book.look(fonts, families, spans[span].style)
+        }
+        let node = spans[span].node
+        let c = source.chars[i]
+        let last = p.items.len()
+        let same = last > 0 && p.items[last - 1].look == look && p.items[last - 1].node == node
+        let primary = book.looks[look].primary
+        let face = primary
+        if primary != NONE {
+            if c == '\n' || c == '\t' || is_ignorable(c) {
+                if same { face = p.items[last - 1].face }
+            } else {
+                let found = book.chains[book.looks[look].chain].face_of_cluster(fonts, source.chars.view_of()[i..end])
+                if found != NONE { face = found }
+            }
+        }
+        if same && p.items[last - 1].face == face {
+            p.items[last - 1].end = end.to_u32()
+        } else {
+            p.items.push(new_item(fonts, mut book, look, node, face, i, end))
+        }
+        i = end
+    }
+}
+
+priv fn new_item(fonts: Fonts, mut book: Book, look: u64, node: u32, face: u32, start: u64, end: u64) -> Item {
+    let style = book.looks[look].style
+    let extent = book.looks[look].extent
+    let space: f32 = 0.0
+    if face != NONE {
+        let own = book.instance(fonts, face, style.weight)
+        // A set line height is centered on the style's first font; `normal` makes room for each.
+        if style.line_height < 0.0 { extent = union(extent, extent_of(book.instances[own].metrics, style.size, style.line_height)) }
+        let first = book.instance(fonts, book.looks[look].primary, style.weight)
+        let f = fonts.faces[book.looks[look].primary].font
+        space = f.advance(f.glyph(' '), book.instances[first].coords) * scale_of(book.instances[first].metrics, style.size)
+    }
+    Item {
+        start: start.to_u32(), end: end.to_u32(), face, look: look.to_u32(), node, size: style.size, weight: style.weight,
+        spacing: style.letter_spacing, space, extent, ellipsis: NONE, hyphen: NONE,
+    }
+}
+
+/// Characters on their way to a font.
+priv struct Batch {
+    chars: Vec<u32>
+    /// The paragraph's character each came from.
+    from: Vec<u32>
+    /// Its width in ems where the font has none; negative to take the font's.
+    ems: Vec<f32>
+    out: Vec<font.Glyph>
+}
+
+/// Shapes everything and adds up the advances. Text in one font is shaped as a whole, also across
+/// spans, as Chrome does: kerning and ligatures don't stop at an element's edge.
+pub fn Paragraph.shape(mut p: Paragraph, chars: [u32], fonts: Fonts, book: Book) {
+    let n = chars.len()
+    let advances: Vec<f32> = Vec.filled(n, 0.0)
+    let batch = Batch { chars: [], from: [], ems: [], out: [] }
+    let i: u64 = 0
+    while i < p.items.len() {
+        let item = p.items[i]
+        let j = i + 1
+        while j < p.items.len() && p.items[j].face == item.face && p.items[j].size == item.size && p.items[j].weight == item.weight && p.items[j].spacing == item.spacing { j += 1 }
+        let end = p.items[j - 1].end
+        i = j
+        if item.face == NONE { continue }
+        let at: u64 = 0
+        while at + 1 < book.instances.len() && !(book.instances[at].face == item.face && book.instances[at].weight == item.weight) { at += 1 }
+        let f = fonts.faces[item.face].font
+        for k in item.start..end {
+            let c = chars[k]
+            if c == '\n' || c == '\t' {
+                p.shape_batch(mut batch, f, book.instances[at], item, mut advances)
+                if c == '\t' {
+                    p.flags[k] |= TAB
+                    p.tabs.push(k)
+                }
+                continue
+            }
+            let sent = c
+            let ems: f32 = -1.0
+            if is_ignorable(c) {
+                // Only joiners mean something to a font.
+                if !(c == ZWJ || c == ZWNJ) { continue }
+            } else if c >= 0x80 && (is_wide_space(c) || c == HYPHEN || c == 0x2011) && f.glyph(c) == 0 {
+                if is_wide_space(c) {
+                    sent = ' '
+                    ems = space_ems(c, f, book.instances[at])
+                } else {
+                    sent = if c == 0x2011 && f.glyph(HYPHEN) != 0 { HYPHEN } else { '-' }
+                }
+            }
+            batch.chars.push(sent)
+            batch.from.push(k)
+            batch.ems.push(ems)
+            p.flags[k] |= SHAPED
+        }
+        p.shape_batch(mut batch, f, book.instances[at], item, mut advances)
+    }
+
+    // Clusters that became one glyph can't be cut or spaced apart.
+    for k in 0..n {
+        if p.flags[k] & (SHAPED | DRAWN) == SHAPED { p.flags[k] &= ~START }
+    }
+    p.pos.reserve(n + 1)
+    let x: f64 = 0.0
+    p.pos.push(x)
+    for item in p.items {
+        for k in item.start..item.end {
+            x += advances[k].to_f64()
+            if item.spacing != 0.0 && (k + 1 == n || p.flags[k + 1] & START != 0) && p.cluster_is_shaped(k) { x += item.spacing.to_f64() }
+            p.pos.push(x)
+        }
+    }
+}
+
+/// Whether the cluster that ends with character `k` has something to space.
+pub fn Paragraph.cluster_is_shaped(p: Paragraph, k: u32) -> bool {
+    let i = k
+    while i > 0 && p.flags[i] & START == 0 { i -= 1 }
+    p.flags[i] & SHAPED != 0
+}
+
+/// Width of a space the font doesn't have, by its name; negative for that of a normal space.
+priv fn space_ems(c: u32, f: font.Font, at: Instance) -> f32 {
+    match c {
+        0x2000 => 0.5,
+        0x2001 => 1.0,
+        0x2002 => 0.5,
+        0x2003 => 1.0,
+        0x2004 => 1.0 / 3.0,
+        0x2005 => 0.25,
+        0x2006 => 1.0 / 6.0,
+        0x2007 => f.advance(f.glyph('0'), at.coords) * scale_of(at.metrics, 1.0),
+        0x2008 => f.advance(f.glyph('.'), at.coords) * scale_of(at.metrics, 1.0),
+        0x2009 => 0.2,
+        0x200a => 0.1,
+        0x202f => 0.2,
+        0x205f => 4.0 / 18.0,
+        0x3000 => 1.0,
+        _ => -1.0,
+    }
+}
+
+pub fn Paragraph.shape_batch(mut p: Paragraph, mut b: Batch, f: font.Font, at: Instance, item: Item, mut advances: Vec<f32>) {
+    let n = b.chars.len()
+    if n == 0 { return }
+    b.out.clear()
+    f.shape(b.chars, at.coords, item.spacing == 0.0, mut b.out)
+    let scale = scale_of(at.metrics, item.size)
+    let last: u64 = 0
+    for g in b.out {
+        // Glyphs stay in the order of the text, whatever the font does.
+        last = std.num.max<u64>(last, std.num.min<u64>(g.cluster.to_u64(), n - 1))
+        let k = b.from[last]
+        p.flags[k] |= DRAWN
+        p.glyphs.push(Shaped { glyph: g.id, char: k, x: advances[k] + g.dx * scale, y: 0.0 - g.dy * scale })
+        advances[k] += if b.ems[last] >= 0.0 { b.ems[last] * item.size } else { g.advance * scale }
+    }
+    b.chars.clear()
+    b.from.clear()
+    b.ems.clear()
+}
+
+/// Makes the ellipses and hyphens that lines may end with.
+pub fn Paragraph.add_tails(mut p: Paragraph, chars: [u32], fonts: Fonts, mut book: Book) {
+    if p.ellipsis || p.clamp > 0 {
+        for i in 0..p.items.len() { p.items[i].ellipsis = p.tail(p.items[i], ELLIPSIS, fonts, mut book) }
+    }
+    let i: u64 = 0
+    for k in 0..p.pieces.len() {
+        let end = p.pieces[k].end
+        if !p.wraps || p.pieces[k].forced || k + 1 == p.pieces.len() || chars[end - 1] != SOFT_HYPHEN { continue }
+        while p.items[i].end < end { i += 1 }
+        if p.items[i].hyphen == NONE { p.items[i].hyphen = p.tail(p.items[i], HYPHEN, fonts, mut book) }
+        p.pieces[k].hyphen = p.items[i].hyphen
+    }
+}
+
+/// The index of `char` in an item's font, or in the next one that has it; "..." or "-" if none.
+pub fn Paragraph.tail(mut p: Paragraph, item: Item, char: u32, fonts: Fonts, mut book: Book) -> u32 {
+    if item.face == NONE { return NONE }
+    for i in 0..p.tails.len() {
+        if p.tails[i].look == item.look && p.tails[i].wanted == item.face && p.tails[i].char == char { return i.to_u32() }
+    }
+    let face = item.face
+    let shown = char
+    let count: u64 = 1
+    if fonts.faces[face].font.glyph(char) == 0 {
+        let plain: u32 = if char == ELLIPSIS { '.' } else { '-' }
+        let other = if char == HYPHEN && fonts.faces[face].font.glyph(plain) != 0 { NONE } else { book.chains[book.looks[item.look].chain].face(fonts, char) }
+        if other != NONE {
+            face = other
+        } else {
+            shown = plain
+            if char == ELLIPSIS { count = 3 }
+        }
+    }
+    let at = book.instance(fonts, face, item.weight)
+    let f = fonts.faces[face].font
+    let glyph = f.glyph(shown)
+    let advance = f.advance(glyph, book.instances[at].coords) * scale_of(book.instances[at].metrics, item.size) + item.spacing
+    let tail = Tail { look: item.look, wanted: item.face, char, face, width: advance * count.to_f32(), glyphs: [] }
+    for i in 0..count { tail.glyphs.push(Placed { glyph, x: advance * i.to_f32(), y: 0.0 }) }
+    p.tails.push(move tail)
+    (p.tails.len() - 1).to_u32()
+}

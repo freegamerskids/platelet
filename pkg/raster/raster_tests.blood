@@ -1,0 +1,598 @@
+/// Expected coverages come from sampling the exact shapes at 128 x 128 points a pixel, shadows from
+/// convolving them with a true Gaussian, gradients from the formula in 64-bit floats.
+namespace raster
+
+priv const WHITE: base.Color = base.Color { r: 255, g: 255, b: 255, a: 255 }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> base.Rect { base.Rect { x, y, w, h } }
+priv fn all(r: f32) -> Radii { Radii { tl: r, tr: r, br: r, bl: r } }
+priv fn rgba(r: u8, g: u8, b: u8, a: u8) -> base.Color { base.Color { r, g, b, a } }
+
+/// No limit, the way a caller without `overflow: hidden` says it.
+priv fn open_clip() -> Clip {
+    Clip { bounds: rect(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.INFINITY, std.f32.INFINITY), rounded: [] }
+}
+
+/// A box of the canvas's size with whole-pixel edges.
+priv fn tight_clip(c: Canvas) -> Clip { Clip { bounds: rect(0.0, 0.0, c.w.to_f32(), c.h.to_f32()), rounded: [] } }
+
+priv fn pixel(c: Canvas, x: u32, y: u32) -> [u8; 4] {
+    let at = (y * c.w + x).to_u64() * 4
+    let p = c.pixels.view_of()
+    [p[at], p[at + 1], p[at + 2], p[at + 3]]
+}
+
+priv fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// The largest difference between channel `channel` of a canvas and `want`, which holds `per`
+/// values a pixel.
+priv fn worst(c: Canvas, channel: u64, want: [u8], per: u64) -> u8 {
+    let most: u8 = 0
+    for i in 0..c.pixels.len() / 4 { most = std.num.max<u8>(most, apart(c.pixels[i * 4 + channel], want[i * per + channel % per])) }
+    most
+}
+
+priv fn near(p: [u8; 4], want: [u8; 4], by: u8) -> bool {
+    for i in 0..4u64 { if apart(p[i], want[i]) > by { return false } }
+    true
+}
+
+test "products round to nearest for every pair of bytes" {
+    let wrong: u32 = 0
+    for a in 0..256u32 {
+        for b in 0..256u32 {
+            let want = (a * b + 127) / 255
+            if times(a.to_u8(), b.to_u8()) != want.to_u8() { wrong += 1 }
+            // Neighbouring channels don't disturb each other.
+            let p = a | ((255 - a) << 8) | (a << 16) | ((255 - a) << 24)
+            let other = ((255 - a) * b + 127) / 255
+            let scaled_px = want | (other << 8) | (want << 16) | (other << 24)
+            if scale_px(p, b) != scaled_px { wrong += 1 }
+            let v = std.simd.u32x4.to_array(scale4(std.simd.u32x4.splat(p), std.simd.u32x4.from_array([b, 0, 255, b])))
+            if v[0] != scaled_px || v[1] != 0 || v[2] != p || v[3] != scaled_px { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "an opaque pixel stays opaque under any color" {
+    let wrong: u32 = 0
+    for a in 0..256u32 {
+        for d in 0..256u32 {
+            let color = premultiplied(rgba(255, 0, 77, a.to_u8()))
+            let out = over_px(color, 0xff00_0000 | d | (d << 8) | (d << 16))
+            if out >> 24 != 255 { wrong += 1 }
+            if out & 0xff != a + (d * (255 - a) + 127) / 255 { wrong += 1 }
+            if a == 255 && out != color { wrong += 1 }
+            if a == 0 && out != (0xff00_0000 | d | (d << 8) | (d << 16)) { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "every row length blends its last pixels like the others" {
+    let clip = open_clip()
+    for w in 1..19u32 {
+        for (color, want) in [(rgba(200, 100, 50, 255), [200u8, 100, 50, 255]), (rgba(200, 100, 50, 128), [100u8, 50, 25, 128])] {
+            let c = Canvas.new(w, 2)
+            c.fill(clip, rect(0.0, 0.0, 99.0, 1.0), SQUARE, Paint.Solid(color))
+            for x in 0..w {
+                assert pixel(c, x, 0) == want
+                assert pixel(c, x, 1) == [0u8, 0, 0, 0]
+            }
+        }
+    }
+}
+
+test "circles and rounded boxes" {
+    let clip = open_clip()
+    let circle = Canvas.new(16, 16)
+    circle.fill(clip, rect(1.3, 0.8, 13.1, 13.1), all(999.0), Paint.Solid(WHITE))
+    assert worst(circle, 3, CIRCLE, 1) <= 4
+    let rounded = Canvas.new(16, 16)
+    rounded.fill(clip, rect(0.6, 1.25, 14.2, 13.5), Radii { tl: 2.0, tr: 6.0, br: 4.5, bl: 0.0 }, Paint.Solid(WHITE))
+    assert worst(rounded, 3, ROUNDED, 1) <= 4
+}
+
+test "boxes thinner than a pixel" {
+    let c = Canvas.new(4, 3)
+    c.fill(open_clip(), rect(1.25, 0.0, 0.5, 3.0), SQUARE, Paint.Solid(WHITE))
+    c.fill(open_clip(), rect(2.75, 1.25, 0.5, 0.5), SQUARE, Paint.Solid(WHITE))
+    assert [pixel(c, 0, 0)[3], pixel(c, 1, 0)[3], pixel(c, 2, 0)[3]] == [0u8, 130, 0]
+    assert [pixel(c, 2, 1)[3], pixel(c, 3, 1)[3]] == [32u8, 32]
+}
+
+/// Boxes, borders and shadows around (25, 25), moved by (dx, dy).
+priv fn draw_scene(mut c: Canvas, dx: f32, dy: f32) {
+    let clip = open_clip()
+    let shape = Radii { tl: 14.0, tr: 9.0, br: 20.0, bl: 3.0 }
+    let blue = rgba(10, 80, 220, 200)
+    let sides = [WHITE, blue, rgba(255, 0, 0, 255), rgba(0, 255, 0, 90)]
+    c.shadow(clip, rect(5.0 + dx, 6.0 + dy, 41.0, 44.0), shape, 2.0, 3.0, 7.0, 1.0, WHITE, false)
+    c.fill(clip, rect(5.25 + dx, 6.0 + dy, 41.25, 44.75), shape, Paint.Solid(blue))
+    c.border(clip, rect(3.25 + dx, 4.0 + dy, 45.25, 48.75), shape, [3.0, 5.5, 2.0, 7.25], sides)
+    c.shadow(clip, rect(5.25 + dx, 6.0 + dy, 41.25, 44.75), shape, 2.0, 3.0, 7.0, 1.0, WHITE, true)
+}
+
+test "a shape cut off by the canvas looks like the same shape on a larger one" {
+    let large = Canvas.new(60, 60)
+    draw_scene(mut large, 0.0, 0.0)
+    let small = Canvas.new(23, 21)
+    draw_scene(mut small, -17.0, -19.0)
+    let corner = Canvas.new(23, 21)
+    draw_scene(mut corner, 0.0, 0.0)
+    for y in 0..21u32 {
+        for x in 0..23u32 {
+            assert near(pixel(small, x, y), pixel(large, x + 17, y + 19), 1)
+            assert near(pixel(corner, x, y), pixel(large, x, y), 1)
+        }
+    }
+}
+
+test "borders" {
+    let c = Canvas.new(16, 16)
+    c.border(open_clip(), rect(1.0, 0.5, 14.0, 14.75), all(6.0), [3.0, 1.5, 2.0, 4.0], [WHITE, WHITE, WHITE, WHITE])
+    assert worst(c, 3, BORDER, 1) <= 4
+}
+
+test "sides of different colors meet along the mitre" {
+    let c = Canvas.new(12, 12)
+    let colors = [rgba(255, 0, 0, 255), rgba(0, 255, 0, 255), rgba(0, 0, 255, 255), base.BLACK]
+    c.border(open_clip(), rect(0.0, 1.0, 12.0, 10.0), SQUARE, [3.0, 2.0, 1.0, 4.0], colors)
+    for channel in 0..4u64 { assert worst(c, channel, MITRED, 4) <= 4 }
+}
+
+test "a box that is all border makes triangles" {
+    let c = Canvas.new(8, 8)
+    let none = base.TRANSPARENT
+    c.border(open_clip(), rect(0.0, 0.0, 8.0, 8.0), SQUARE, [0.0, 4.0, 8.0, 4.0], [none, none, WHITE, none])
+    // Rises to the middle of the top edge, half a pixel a row on each side.
+    assert [pixel(c, 0, 7)[3], pixel(c, 1, 7)[3], pixel(c, 6, 7)[3], pixel(c, 7, 7)[3]] == [191u8, 255, 255, 191]
+    assert [pixel(c, 2, 0)[3], pixel(c, 3, 0)[3], pixel(c, 4, 0)[3], pixel(c, 5, 0)[3]] == [0u8, 64, 64, 0]
+}
+
+test "a clip multiplies coverage" {
+    let clip = Clip { bounds: rect(1.5, 0.25, 12.25, 14.5), rounded: [(rect(2.0, 2.0, 12.5, 12.0), all(5.5))] }
+    let filled = Canvas.new(16, 16)
+    filled.fill(clip, rect(-5.0, -5.0, 50.0, 50.0), all(3.0), Paint.Solid(WHITE))
+    assert worst(filled, 3, CLIPPED, 1) <= 4
+    let pixels: Vec<u8> = Vec.filled(16 * 16 * 4, 255u8)
+    let drawn = Canvas.new(16, 16)
+    drawn.image(clip, 0, 0, 16, 16, pixels.view_of(), true)
+    assert worst(drawn, 3, CLIPPED, 1) <= 4
+    let blended = Canvas.new(16, 16)
+    blended.image(clip, 0, 0, 16, 16, pixels.view_of(), false)
+    assert blended.pixels.view_of().eq(drawn.pixels.view_of())
+    let masked = Canvas.new(16, 16)
+    masked.mask(clip, Mask { left: -1, top: -2, w: 16, h: 16, coverage: Vec.filled(256, 255u8) }, 1, 2, WHITE)
+    assert masked.pixels.view_of().eq(drawn.pixels.view_of())
+}
+
+/// A ring of quadratics and a cubic stroke. The first contour is closed by `Close`, the last not.
+priv fn glyph() -> base.Path {
+    let p = base.Path.new()
+    p.move_to(500.0, 0.0)
+    p.quad_to(900.0, 0.0, 900.0, 350.0)
+    p.quad_to(900.0, 700.0, 500.0, 700.0)
+    p.quad_to(100.0, 700.0, 100.0, 350.0)
+    p.quad_to(100.0, 0.0, 500.0, 0.0)
+    p.close()
+    p.move_to(500.0, 150.0)
+    p.quad_to(250.0, 150.0, 250.0, 350.0)
+    p.quad_to(250.0, 550.0, 500.0, 550.0)
+    p.quad_to(750.0, 550.0, 750.0, 350.0)
+    p.quad_to(750.0, 150.0, 500.0, 150.0)
+    p.close()
+    p.move_to(0.0, 820.0)
+    p.verbs.push(.Cubic)
+    for v in [100.0f32, 1000.0, 300.0, 600.0, 400.0, 900.0] { p.points.push(v) }
+    p.line_to(0.0, 900.0)
+    p
+}
+
+test "an outline with a hole and curves" {
+    let c = Canvas.new(16, 18)
+    let m = Mask.of(glyph(), 0.016, -0.016, 0.4, 14.3)
+    c.mask(open_clip(), m, 0, 0, WHITE)
+    assert worst(c, 3, GLYPH, 1) <= 6
+    // The same outline somewhere else in the image, with the rest of its offset in the mask.
+    let moved = Canvas.new(16, 18)
+    let n = Mask.of(glyph(), 0.016, -0.016, -6.6, 11.3)
+    moved.mask(open_clip(), n, 7, 3, WHITE)
+    assert worst(moved, 3, GLYPH, 1) <= 6
+}
+
+/// A box as a contour, clockwise or the other way around.
+priv fn box_path(mut p: base.Path, x0: f32, y0: f32, x1: f32, y1: f32, clockwise: bool) {
+    p.move_to(x0, y0)
+    if clockwise { p.line_to(x1, y0) } else { p.line_to(x0, y1) }
+    p.line_to(x1, y1)
+    if clockwise { p.line_to(x0, y1) } else { p.line_to(x1, y0) }
+}
+
+test "contours that overlap in one direction add up, opposite ones make a hole" {
+    let p = base.Path.new()
+    box_path(mut p, 1.0, 0.0, 5.0, 4.0, true)
+    box_path(mut p, 3.0, 2.0, 7.5, 6.0, true)
+    let m = Mask.of(p, 1.0, 1.0, -9.0, 20.0)
+    assert m.left == -8 && m.top == 20 && m.w == 7 && m.h == 6
+    assert m.coverage.view_of()[2 * 7..3 * 7].eq([255u8, 255, 255, 255, 255, 255, 130])
+    assert m.coverage.view_of()[5 * 7..6 * 7].eq([0u8, 0, 255, 255, 255, 255, 130])
+    box_path(mut p, 3.0, 2.0, 5.0, 4.0, false)
+    box_path(mut p, 3.0, 2.0, 5.0, 4.0, false)
+    let holed = Mask.of(p, 1.0, 1.0, 0.0, 0.0)
+    assert holed.coverage.view_of()[2 * 7..3 * 7].eq([255u8, 255, 0, 0, 255, 255, 130])
+}
+
+test "masks that can't be made are empty" {
+    let p = base.Path.new()
+    assert Mask.of(p, 1.0, 1.0, 0.0, 0.0).w == 0
+    p.move_to(0.0, 0.0)
+    p.line_to(5000.0, 0.0)
+    p.line_to(0.0, 10.0)
+    assert Mask.of(p, 1.0, 1.0, 0.0, 0.0).w == 0
+    assert Mask.of(p, 0.5, 1.0, 0.0, 0.0).w == 2500
+    for bad in [std.f32.NAN, std.f32.INFINITY, 1.0e30, 0.0] { assert Mask.of(p, bad, bad, 0.0, 0.0).w == 0 }
+    for bad in [std.f32.NAN, std.f32.INFINITY, 1.0e30] { assert Mask.of(p, 0.01, 0.01, bad, 0.0).w == 0 }
+    // Points are missing for the last verb.
+    p.verbs.push(.Cubic)
+    assert Mask.of(p, 0.01, 1.0, 0.0, 0.0).w == 50
+}
+
+/// The largest difference from `want`, which lists x, y and the alpha in tenths.
+priv fn shadow_worst(c: Canvas, want: [(u32, u32, u32)]) -> u32 {
+    let most: u32 = 0
+    for (x, y, tenths) in want {
+        let have = pixel(c, x, y)[3].to_u32() * 10
+        most = std.num.max<u32>(most, if have > tenths { have - tenths } else { tenths - have })
+    }
+    most
+}
+
+/// The shadow that a box far away throws into the canvas, whole.
+priv fn cast(w: u32, h: u32, r: base.Rect, radius: f32, blur: f32) -> Canvas {
+    let c = Canvas.new(w, h)
+    c.shadow(open_clip(), rect(r.x - 5000.0, r.y, r.w, r.h), all(radius), 5000.0, 0.0, blur, 0.0, WHITE, false)
+    c
+}
+
+test "the shadow of a large box has a Gaussian's profile" {
+    let c = cast(300, 250, rect(50.0, 50.0, 200.0, 150.0), 0.0, 20.0)
+    assert shadow_worst(c, [
+        (20, 125, 4), (25, 125, 18), (30, 125, 65), (35, 125, 188), (40, 125, 436), (45, 125, 832), (50, 125, 1326),
+        (55, 125, 1807), (60, 125, 2175), (65, 125, 2395), (70, 125, 2498), (75, 125, 2536), (80, 125, 2547),
+        (50, 50, 689), (60, 45, 710), (40, 60, 372), (249, 199, 689), (255, 205, 216), (150, 199, 1326), (150, 210, 375),
+    ]) <= 30
+    let total: u64 = 0
+    for i in 0..300 * 250u64 { total += c.pixels[i * 4 + 3].to_u64() }
+    // 200 x 150 x 255, within a thousandth.
+    assert total > 7_642_000 && total < 7_658_000
+}
+
+test "wide and narrow shadows of rounded boxes" {
+    assert shadow_worst(cast(300, 270, rect(90.0, 90.0, 120.0, 90.0), 24.0, 60.0), [
+        (150, 135, 2091), (90, 90, 598), (60, 135, 335), (100, 100, 972), (150, 180, 1176), (210, 180, 566),
+        (230, 200, 130), (30, 135, 47), (150, 60, 385), (190, 95, 1028),
+    ]) <= 40
+    assert shadow_worst(cast(100, 80, rect(20.0, 20.0, 60.0, 40.0), 12.0, 6.0), [
+        (20, 20, 161), (22, 22, 698), (24, 24, 1597), (18, 40, 788), (20, 40, 1443), (22, 40, 2032), (50, 19, 1107),
+        (50, 24, 2378), (78, 58, 366), (75, 56, 1361), (15, 40, 172), (26, 20, 904),
+    ]) <= 40
+    assert shadow_worst(cast(30, 30, rect(10.0, 10.0, 10.0, 10.0), 5.0, 3.0), [
+        (15, 15, 2531), (10, 10, 395), (10, 15, 1430), (12, 11, 1579), (9, 14, 801), (8, 15, 332), (19, 19, 395),
+        (18, 17, 1579), (15, 20, 801),
+    ]) <= 40
+}
+
+test "an inset shadow is the rest of a shadow, inside the box" {
+    let clip = open_clip()
+    let c = Canvas.new(100, 80)
+    c.shadow(clip, rect(20.0, 20.0, 60.0, 40.0), all(8.0), 0.0, 3.0, 14.0, 6.0, WHITE, true)
+    // The hole is the box 6 smaller on every side and 3 lower: 48 x 28 at (26, 29), radius 2.
+    let hole = cast(100, 80, rect(26.0, 29.0, 48.0, 28.0), 2.0, 14.0)
+    let wrong: u32 = 0
+    for y in 0..80u32 {
+        for x in 0..100u32 {
+            let inside = x >= 28 && x < 72 && y >= 20 && y < 60
+            let outside = x < 20 || x >= 80 || y < 20 || y >= 60
+            if inside && apart(pixel(c, x, y)[3], 255 - pixel(hole, x, y)[3]) > 1 { wrong += 1 }
+            if outside && pixel(c, x, y)[3] != 0 { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+test "a shadow without blur is exact, spreads, and stays off the box" {
+    let clip = open_clip()
+    let c = Canvas.new(20, 20)
+    c.shadow(clip, rect(5.0, 5.0, 8.0, 8.0), SQUARE, 2.0, 1.0, 0.0, 1.5, WHITE, false)
+    // The shadow is 11 x 11 at (5.5, 4.5).
+    for (x, y, a) in [(5u32, 4u32, 65u8), (6, 4, 130), (4, 6, 0), (5, 5, 0), (12, 12, 0), (13, 12, 255), (12, 13, 255), (15, 14, 255), (16, 14, 130), (15, 15, 130), (16, 16, 0)] {
+        assert pixel(c, x, y)[3] == a
+    }
+    // An inset spread of 2 is a frame 2 wide.
+    let frame = Canvas.new(20, 20)
+    frame.shadow(clip, rect(5.0, 5.0, 8.0, 8.0), SQUARE, 0.0, 0.0, 0.0, 2.0, WHITE, true)
+    for (x, y, a) in [(4u32, 5u32, 0u8), (5, 5, 255), (6, 8, 255), (7, 7, 0), (10, 10, 0), (11, 10, 255), (12, 12, 255), (13, 12, 0)] {
+        assert pixel(frame, x, y)[3] == a
+    }
+    // One that leaves no hole fills the box.
+    let full = Canvas.new(20, 20)
+    full.shadow(clip, rect(5.0, 5.0, 8.0, 8.0), SQUARE, 0.0, 0.0, 9.0, 4.0, WHITE, true)
+    assert pixel(full, 9, 9)[3] == 255 && pixel(full, 4, 9)[3] == 0
+}
+
+priv fn stops() -> Vec<Stop> {
+    [Stop { color: rgba(255, 0, 0, 255), at: 0.25 }, Stop { color: rgba(0, 0, 255, 255), at: 0.5 }, Stop { color: rgba(0, 255, 0, 0), at: 1.0 }]
+}
+
+test "linear gradients along the axes and across" {
+    let clip = open_clip()
+    let whole_box = rect(0.0, 0.0, 100.0, 100.0)
+    let across = Canvas.new(100, 100)
+    across.fill(clip, whole_box, SQUARE, Paint.Linear { x0: 0.0, y0: 0.0, x1: 100.0, y1: 0.0, stops: stops() })
+    let down = Canvas.new(100, 100)
+    down.fill(clip, whole_box, SQUARE, Paint.Linear { x0: 0.0, y0: 0.0, x1: 0.0, y1: 100.0, stops: stops() })
+    for (at, want) in [
+        (0u32, [255u8, 0, 0, 255]), (24, [255u8, 0, 0, 255]), (30, [199u8, 0, 56, 255]), (49, [5u8, 0, 250, 255]),
+        (50, [0u8, 1, 252, 252]), (75, [0u8, 0, 125, 125]), (99, [0u8, 0, 3, 3]),
+    ] {
+        let premultiplied_want = [want[0], 0u8, want[2], want[3]]
+        assert near(pixel(across, at, 0), premultiplied_want, 1) && near(pixel(across, at, 99), premultiplied_want, 1)
+        assert near(pixel(down, 0, at), premultiplied_want, 1) && near(pixel(down, 99, at), premultiplied_want, 1)
+    }
+    // At 45 degrees, (x + y + 1) / 200 along.
+    let slanted = Canvas.new(100, 100)
+    slanted.fill(clip, whole_box, SQUARE, Paint.Linear { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0, stops: stops() })
+    for (x, y, want) in [
+        (10u32, 20u32, [255u8, 0, 0, 255]), (30, 30, [199u8, 0, 56, 255]), (99, 0, [0u8, 0, 255, 255]), (75, 74, [0u8, 0, 128, 128]),
+        (99, 99, [0u8, 0, 1, 1]),
+    ] { assert near(pixel(slanted, x, y), want, 2) }
+}
+
+test "hard stops change color between two pixels" {
+    let clip = open_clip()
+    let hard = [Stop { color: WHITE, at: 0.0 }, Stop { color: WHITE, at: 0.333 }, Stop { color: base.BLACK, at: 0.333 }, Stop { color: base.BLACK, at: 1.0 }]
+    let c = Canvas.new(1200, 8)
+    c.fill(clip, rect(0.0, 0.0, 1200.0, 8.0), SQUARE, Paint.Linear { x0: 0.0, y0: 0.0, x1: 1200.0, y1: 1.2, stops: std.slice.to_vec(hard) })
+    // 0.333 * 1200 = 399.6, and the slope moves it by less than a hundredth.
+    assert pixel(c, 398, 0) == [255u8, 255, 255, 255] && pixel(c, 399, 0) == [255u8, 255, 255, 255]
+    assert pixel(c, 400, 0) == [0u8, 0, 0, 255] && pixel(c, 400, 7) == [0u8, 0, 0, 255]
+    let round = Canvas.new(200, 200)
+    round.fill(clip, rect(0.0, 0.0, 200.0, 200.0), SQUARE, Paint.Radial { x: 100.0, y: 100.0, rx: 90.0, ry: 45.0, stops: std.slice.to_vec(hard) })
+    // 0.333 is 29.97 pixels along x and 14.985 along y.
+    assert pixel(round, 129, 100)[0] == 255 && pixel(round, 130, 100)[0] == 0
+    assert pixel(round, 100, 114)[0] == 255 && pixel(round, 100, 115)[0] == 0
+}
+
+test "a radial gradient and its color outside" {
+    let c = Canvas.new(100, 100)
+    let two = [Stop { color: WHITE, at: 0.0 }, Stop { color: base.BLACK, at: 1.0 }]
+    c.fill(open_clip(), rect(0.0, 0.0, 100.0, 100.0), SQUARE, Paint.Radial { x: 50.0, y: 50.0, rx: 50.0, ry: 25.0, stops: std.slice.to_vec(two) })
+    // 255 * (1 - sqrt((dx / 50)^2 + (dy / 25)^2)) at pixel centers.
+    for (x, y, want) in [(50u32, 50u32, 249u8), (75, 50, 125), (50, 62, 127), (60, 60, 135), (99, 50, 3), (0, 0, 0), (50, 80, 0)] {
+        assert near(pixel(c, x, y), [want, want, want, 255], 1)
+    }
+}
+
+test "degenerate gradients" {
+    let clip = open_clip()
+    let last = rgba(0, 0, 200, 255)
+    let two = [Stop { color: WHITE, at: 0.0 }, Stop { color: last, at: 1.0 }]
+    let list: Vec<Paint> = []
+    list.push(Paint.Linear { x0: 5.0, y0: 5.0, x1: 5.0, y1: 5.0, stops: std.slice.to_vec(two) })
+    list.push(Paint.Linear { x0: std.f32.NAN, y0: 5.0, x1: 5.0, y1: 5.0, stops: std.slice.to_vec(two) })
+    list.push(Paint.Linear { x0: 0.0, y0: 0.0, x1: std.f32.INFINITY, y1: 5.0, stops: std.slice.to_vec(two) })
+    list.push(Paint.Radial { x: 5.0, y: 5.0, rx: 0.0, ry: 5.0, stops: std.slice.to_vec(two) })
+    list.push(Paint.Radial { x: std.f32.NAN, y: 5.0, rx: 5.0, ry: 5.0, stops: std.slice.to_vec(two) })
+    list.push(Paint.Linear { x0: 0.0, y0: 0.0, x1: 9.0, y1: 0.0, stops: [Stop { color: last, at: 0.5 }] })
+    for i in 0..list.len() {
+        let c = Canvas.new(8, 8)
+        c.fill(clip, rect(0.0, 0.0, 8.0, 8.0), SQUARE, list[i])
+        assert pixel(c, 3, 3) == [0u8, 0, 200, 255]
+    }
+    let c = Canvas.new(8, 8)
+    c.fill(clip, rect(0.0, 0.0, 8.0, 8.0), SQUARE, Paint.Linear { x0: 0.0, y0: 0.0, x1: 9.0, y1: 0.0, stops: [] })
+    assert pixel(c, 3, 3) == [0u8, 0, 0, 0]
+}
+
+test "images are placed, cut off and blended" {
+    let pixels: Vec<u8> = []
+    for y in 0..5u8 { for x in 0..7u8 { for v in [x * 30, y * 50, 200, 128] { pixels.push(v) } } }
+    let clip = open_clip()
+    let c = Canvas.new(6, 6)
+    c.fill(clip, rect(0.0, 0.0, 6.0, 6.0), SQUARE, Paint.Solid(WHITE))
+    c.image(tight_clip(c), -2, 3, 7, 5, pixels.view_of(), false)
+    // (60, 50, 200) at half alpha over white is (157, 152, 227).
+    assert near(pixel(c, 0, 4), [157, 152, 227, 255], 1) && near(pixel(c, 4, 4), [217, 152, 227, 255], 1)
+    assert pixel(c, 5, 4) == [255u8, 255, 255, 255] && pixel(c, 0, 2) == [255u8, 255, 255, 255]
+    let exact = Canvas.new(6, 6)
+    exact.image(clip, 1, 1, 7, 5, pixels.view_of(), true)
+    assert pixel(exact, 1, 1) == [0u8, 0, 200, 128] && pixel(exact, 5, 5) == [120u8, 200, 200, 128] && pixel(exact, 0, 5) == [0u8, 0, 0, 0]
+    // Fewer pixels than promised: the rows that are there are drawn.
+    let short = Canvas.new(6, 6)
+    short.image(clip, 0, 0, 7, 500, pixels.view_of()[0..7 * 4 * 2 + 5], true)
+    assert pixel(short, 0, 1)[3] == 128 && pixel(short, 0, 2)[3] == 0
+}
+
+test "layers are faded and limited to their area" {
+    let clip = open_clip()
+    let c = Canvas.new(9, 4)
+    let layer = Canvas.new(9, 4)
+    c.fill(clip, rect(0.0, 0.0, 9.0, 4.0), SQUARE, Paint.Solid(WHITE))
+    layer.fill(clip, rect(0.0, 0.0, 9.0, 4.0), SQUARE, Paint.Solid(rgba(200, 0, 0, 128)))
+    assert c.is_opaque() && !layer.is_opaque()
+    c.layer(layer, rect(1.0, 1.0, 7.0, 2.0), 0.5)
+    // Alpha is 128 * 128 / 255 = 64: 50 + 191, 191.
+    assert pixel(c, 1, 1) == [241u8, 191, 191, 255] && pixel(c, 7, 2) == [241u8, 191, 191, 255]
+    assert pixel(c, 0, 1) == [255u8, 255, 255, 255] && pixel(c, 8, 1) == [255u8, 255, 255, 255] && pixel(c, 1, 3) == [255u8, 255, 255, 255]
+    c.layer(layer, rect(0.0, 0.0, 9.0, 4.0), std.f32.NAN)
+    assert pixel(c, 0, 0) == [255u8, 255, 255, 255]
+    assert c.is_opaque()
+}
+
+test "one translucent pixel anywhere is found" {
+    let c = Canvas.new(33, 17)
+    c.fill(open_clip(), rect(0.0, 0.0, 33.0, 17.0), SQUARE, Paint.Solid(WHITE))
+    for i in [0u64, 100, 255, 256, 400, 559, 560] {
+        c.pixels[i * 4 + 3] = 254
+        assert !c.is_opaque()
+        c.pixels[i * 4 + 3] = 255
+    }
+    assert c.is_opaque()
+}
+
+test "no size, position or radius traps, and nothing opaque turns translucent" {
+    let odd = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 1.0e30, -1.0e30, -3.5, 0.0, 1.0e-30, 0.4, 7.3, 5000.0]
+    let c = Canvas.new(13, 9)
+    c.fill(open_clip(), rect(0.0, 0.0, 13.0, 9.0), SQUARE, Paint.Solid(WHITE))
+    let pixels: Vec<u8> = Vec.filled(64, 200u8)
+    let half = rgba(10, 200, 30, 128)
+    let mask = Mask.of(glyph(), 0.01, -0.01, 0.5, 5.0)
+    for a in odd {
+        for b in odd {
+            for (x, y, w, h, r, s) in [(a, b, 6.0f32, 5.0f32, 3.0f32, 2.0f32), (1.0f32, 2.0f32, a, b, 9.0f32, 1.0f32), (2.0f32, 2.0f32, 8.0f32, 5.0f32, a, b), (a, 1.0f32, b, 7.0f32, b, a)] {
+                let box = rect(x, y, w, h)
+                let fine = Clip { bounds: rect(0.5, 0.0, 11.0, 9.0), rounded: [(rect(1.0, 1.0, 11.0, 7.5), all(3.0))] }
+                let bad = Clip { bounds: open_clip().bounds, rounded: [(box, all(r))] }
+                for (clip, target) in [(fine, box), (bad, rect(0.0, 0.0, 13.0, 9.0))] {
+                    c.fill(clip, target, all(r), Paint.Solid(half))
+                    c.fill(clip, target, all(r), Paint.Linear { x0: a, y0: 1.0, x1: b, y1: 7.0, stops: [Stop { color: half, at: b }, Stop { color: WHITE, at: a }] })
+                    c.fill(clip, target, all(r), Paint.Radial { x: a, y: 1.0, rx: b, ry: 7.0, stops: [Stop { color: half, at: 0.0 }, Stop { color: WHITE, at: s }] })
+                    c.border(clip, target, all(r), [s, r, 1.0, 2.0], [half, WHITE, base.BLACK, half])
+                    c.border(clip, target, all(r), [s, s, 1.0, 2.0], [half, half, half, half])
+                    c.shadow(clip, target, all(r), s, r, 6.0, s, half, false)
+                    c.shadow(clip, target, all(r), s, 1.0, r, s, half, true)
+                    c.shadow(clip, target, all(4.0), 0.0, 1.0, s, r, half, false)
+                    c.image(clip, a.to_i32(), b.to_i32(), 4, 4, pixels.view_of(), false)
+                    c.mask(clip, mask, b.to_i32(), a.to_i32(), half)
+                }
+                c.layer(Canvas.new(5, 20), box, s)
+            }
+        }
+    }
+    assert c.is_opaque()
+    let empty = Canvas.new(0, 7)
+    empty.fill(open_clip(), rect(0.0, 0.0, 5.0, 5.0), all(2.0), Paint.Solid(WHITE))
+    empty.shadow(open_clip(), rect(0.0, 0.0, 5.0, 5.0), all(2.0), 0.0, 0.0, 5.0, 0.0, WHITE, false)
+    assert empty.pixels.len() == 0
+}
+
+/// A circle 13.1 wide at (1.3, 0.8).
+priv const CIRCLE: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 15, 47, 41, 6, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 69, 193, 253, 255, 255, 244, 161, 33, 0, 0, 0, 0,
+    0, 0, 0, 136, 255, 255, 255, 255, 255, 255, 255, 242, 72, 0, 0, 0,
+    0, 0, 111, 255, 255, 255, 255, 255, 255, 255, 255, 255, 245, 45, 0, 0,
+    0, 21, 244, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 188, 0, 0,
+    0, 109, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 33, 0,
+    0, 163, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 86, 0,
+    0, 177, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 100, 0,
+    0, 151, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 74, 0,
+    0, 84, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 247, 15, 0,
+    0, 5, 220, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 149, 0, 0,
+    0, 0, 59, 248, 255, 255, 255, 255, 255, 255, 255, 255, 215, 15, 0, 0,
+    0, 0, 0, 66, 232, 255, 255, 255, 255, 255, 255, 196, 25, 0, 0, 0,
+    0, 0, 0, 0, 15, 116, 192, 225, 220, 174, 85, 2, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// 14.2 x 13.5 at (0.6, 1.25), radii 2, 6, 4.5 and 0.
+priv const ROUNDED: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 98, 187, 191, 191, 191, 191, 191, 191, 179, 127, 32, 0, 0, 0, 0,
+    58, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 249, 117, 0, 0, 0,
+    101, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 120, 0, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 36, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 135, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 190, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 203, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 203, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 203, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 200, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 156, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 50, 0,
+    102, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 251, 102, 0, 0,
+    76, 191, 191, 191, 191, 191, 191, 191, 191, 191, 188, 147, 45, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// A border 3, 1.5, 2 and 4 wide around 14 x 14.75 at (1, 0.5), radius 6.
+priv const BORDER: [u8; 256] = [
+    0, 0, 0, 0, 8, 77, 120, 128, 128, 120, 77, 8, 0, 0, 0, 0,
+    0, 0, 0, 92, 233, 255, 255, 255, 255, 255, 255, 233, 92, 0, 0, 0,
+    0, 0, 116, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 116, 0, 0,
+    0, 50, 252, 255, 255, 254, 161, 128, 128, 134, 173, 243, 255, 252, 50, 0,
+    0, 165, 255, 255, 255, 136, 0, 0, 0, 0, 0, 16, 162, 255, 165, 0,
+    0, 232, 255, 255, 255, 32, 0, 0, 0, 0, 0, 0, 2, 198, 232, 0,
+    0, 254, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 130, 254, 0,
+    0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 128, 255, 0,
+    0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 128, 255, 0,
+    0, 252, 255, 255, 255, 2, 0, 0, 0, 0, 0, 0, 0, 133, 252, 0,
+    0, 220, 255, 255, 255, 27, 0, 0, 0, 0, 0, 0, 0, 188, 220, 0,
+    0, 141, 255, 255, 255, 91, 0, 0, 0, 0, 0, 0, 77, 255, 141, 0,
+    0, 25, 238, 255, 255, 210, 10, 0, 0, 0, 9, 112, 247, 238, 25, 0,
+    0, 0, 66, 243, 255, 255, 225, 191, 191, 200, 243, 255, 243, 66, 0, 0,
+    0, 0, 0, 40, 177, 252, 255, 255, 255, 255, 252, 177, 40, 0, 0, 0,
+    0, 0, 0, 0, 0, 17, 57, 64, 64, 57, 17, 0, 0, 0, 0, 0,
+]
+
+/// The coverage of the top, right and bottom side and of all of them, for a border 3, 2, 1 and 4 wide
+/// around 12 x 10 at (0, 1).
+priv const MITRED: [u8; 576] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    96, 0, 0, 255, 244, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 170, 85, 0, 255,
+    0, 0, 0, 255, 43, 0, 0, 255, 212, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 234, 21, 0, 255, 21, 234, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 11, 0, 0, 255, 159, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 85, 170, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255,
+    0, 0, 32, 255, 0, 0, 96, 255, 0, 0, 159, 255, 0, 0, 223, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 64, 191, 255, 0, 191, 64, 255,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// 12.25 x 14.5 at (1.5, 0.25) times 12.5 x 12 at (2, 2) with radius 5.5.
+priv const CLIPPED: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 35, 157, 230, 254, 255, 247, 200, 99, 2, 0, 0, 0,
+    0, 0, 0, 75, 244, 255, 255, 255, 255, 255, 255, 255, 183, 7, 0, 0,
+    0, 0, 35, 244, 255, 255, 255, 255, 255, 255, 255, 255, 255, 114, 0, 0,
+    0, 0, 157, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 189, 0, 0,
+    0, 0, 230, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 0, 0,
+    0, 0, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 0, 0,
+    0, 0, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 0, 0,
+    0, 0, 230, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 191, 0, 0,
+    0, 0, 157, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 189, 0, 0,
+    0, 0, 35, 244, 255, 255, 255, 255, 255, 255, 255, 255, 255, 114, 0, 0,
+    0, 0, 0, 75, 244, 255, 255, 255, 255, 255, 255, 255, 183, 7, 0, 0,
+    0, 0, 0, 0, 35, 157, 230, 254, 255, 247, 200, 99, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The outline of `glyph()` at (0.4, 14.3), 0.016 pixels a unit.
+priv const GLYPH: [u8; 288] = [
+    119, 111, 174, 254, 255, 255, 141, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 0, 0, 53, 163, 162, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 33, 131, 191, 221, 229, 217, 182, 114, 17, 0, 0, 0,
+    0, 0, 0, 100, 248, 255, 255, 255, 255, 255, 255, 255, 235, 62, 0, 0,
+    0, 0, 59, 253, 255, 254, 192, 141, 129, 147, 209, 255, 255, 238, 22, 0,
+    0, 0, 173, 255, 247, 66, 0, 0, 0, 0, 0, 109, 255, 255, 122, 0,
+    0, 0, 232, 255, 151, 0, 0, 0, 0, 0, 0, 0, 202, 255, 181, 0,
+    0, 0, 253, 255, 105, 0, 0, 0, 0, 0, 0, 0, 156, 255, 202, 0,
+    0, 0, 245, 255, 124, 0, 0, 0, 0, 0, 0, 0, 175, 255, 194, 0,
+    0, 0, 202, 255, 216, 10, 0, 0, 0, 0, 0, 33, 245, 255, 151, 0,
+    0, 0, 112, 255, 255, 208, 90, 39, 27, 45, 108, 229, 255, 255, 61, 0,
+    0, 0, 6, 192, 255, 255, 255, 255, 255, 255, 255, 255, 255, 147, 0, 0,
+    0, 0, 0, 8, 128, 231, 255, 255, 255, 255, 255, 216, 99, 1, 0, 0,
+    0, 0, 0, 0, 0, 2, 38, 68, 75, 64, 29, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]

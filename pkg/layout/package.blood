@@ -1,0 +1,8 @@
+/// Block, flex, grid and inline layout.
+Package {
+    name: "layout"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "base" }, Dep { name: "css" }, Dep { name: "font" }, Dep { name: "text" }]
+}

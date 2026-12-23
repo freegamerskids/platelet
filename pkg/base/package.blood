@@ -1,0 +1,7 @@
+/// Geometry, colors and text styles shared by every package.
+Package {
+    name: "base"
+    src: "."
+    caps: []
+    deps: []
+}

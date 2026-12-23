@@ -1,0 +1,256 @@
+/// What a shape is filled with: one color, or a gradient computed row by row.
+namespace raster
+
+priv const RAMP: u64 = 1024
+
+/// `.Down` has one color per row, `.Across` the same row everywhere.
+@derive(Copy, Eq)
+priv enum Shade { Plain, Down, Across, Slanted, Round }
+
+priv struct Brush {
+    shade: Shade
+    /// The row's premultiplied color, for `.Plain` and `.Down`.
+    color: u32
+    /// Every pixel is opaque.
+    opaque: bool
+    /// The window's left edge, which rows count from.
+    x0: f32
+    /// A pixel's place on the gradient: `tx * x + ty * y + t0`, or for a radial one the length of
+    /// `((x - cx) * tx, (y - cy) * ty)`.
+    tx: f32
+    ty: f32
+    t0: f32
+    cx: f32
+    cy: f32
+    /// Positions, never decreasing, and four premultiplied channels from 0 to 255 for each.
+    at: Vec<f32>
+    colors: Vec<f32>
+    /// The segment the last color came from; the next one is rarely far.
+    near: u64
+    /// Colors at equal steps from the first stop to the last. Empty if stops are too close to each
+    /// other for that, or if it wouldn't pay off.
+    ramp: Vec<u32>
+    ts: Vec<f32>
+    line: Vec<u8>
+}
+
+priv fn plain_brush(color: u32) -> Brush {
+    Brush {
+        shade: .Plain, color, opaque: color >> 24 == 255, x0: 0.0, tx: 0.0, ty: 0.0, t0: 0.0, cx: 0.0, cy: 0.0,
+        at: [], colors: [], near: 0, ramp: [], ts: [], line: [],
+    }
+}
+
+priv fn last_color(stops: view Vec<Stop>) -> u32 {
+    let n = stops.len()
+    if n == 0 { 0 } else { premultiplied(stops[n - 1].color) }
+}
+
+priv fn usable(v: f64) -> bool { v.abs() <= 1000000000.0 }
+
+/// The brush for the window `k`, which must not be empty.
+priv fn new_brush(paint: view Paint, k: Clipper) -> Brush {
+    match paint {
+        .Solid(color) => plain_brush(premultiplied(color)),
+        .Linear { x0, y0, x1, y1, stops } => {
+            let dx = x1.to_f64() - x0.to_f64()
+            let dy = y1.to_f64() - y0.to_f64()
+            let len = dx * dx + dy * dy
+            let tx = dx / len
+            let ty = dy / len
+            let t0 = -(x0.to_f64() * tx + y0.to_f64() * ty)
+            // Without a direction there is nothing but the end of the gradient.
+            if stops.len() < 2 || !usable(tx) || !usable(ty) || !usable(t0) { return plain_brush(last_color(stops)) }
+            let b = plain_brush(0)
+            b.tx = tx.to_f32()
+            b.ty = ty.to_f32()
+            b.t0 = t0.to_f32()
+            // Less than a quarter of a color step from one side of the window to the other.
+            let small = 0.0009
+            b.shade = if (tx * (k.x1 - k.x0).to_f64()).abs() < small {
+                Shade.Down
+            } else if (ty * (k.y1 - k.y0).to_f64()).abs() < small {
+                Shade.Across
+            } else {
+                Shade.Slanted
+            }
+            set_stops(mut b, stops, k)
+            b
+        },
+        .Radial { x, y, rx, ry, stops } => {
+            if stops.len() < 2 || !(rx > 0.000001) || !(ry > 0.000001) || !usable(x.to_f64()) || !usable(y.to_f64()) {
+                return plain_brush(last_color(stops))
+            }
+            let b = plain_brush(0)
+            b.shade = .Round
+            b.tx = 1.0 / rx
+            b.ty = 1.0 / ry
+            b.cx = x
+            b.cy = y
+            set_stops(mut b, stops, k)
+            b
+        },
+    }
+}
+
+priv fn set_stops(mut b: Brush, stops: view Vec<Stop>, k: Clipper) {
+    let last = -LIMIT
+    b.opaque = true
+    for i in 0..stops.len() {
+        let s = stops[i]
+        // A stop before its predecessor moves up to it.
+        if s.at > last { last = std.f32.min(s.at, LIMIT) }
+        b.at.push(last)
+        let a = s.color.a.to_f32()
+        b.colors.push(s.color.r.to_f32() * a / 255.0)
+        b.colors.push(s.color.g.to_f32() * a / 255.0)
+        b.colors.push(s.color.b.to_f32() * a / 255.0)
+        b.colors.push(a)
+        if s.color.a != 255 { b.opaque = false }
+    }
+    b.x0 = k.x0.to_f32()
+    let width = (k.x1 - k.x0).to_u64()
+    if b.shade is .Down { return }
+    b.ts = Vec.filled(width, 0.0f32)
+    b.line = Vec.filled(width * 4, 0u8)
+    if b.shade is .Across {
+        shade_line(mut b, k.y0, 0, width)
+        return
+    }
+    let span = b.at[b.at.len() - 1] - b.at[0]
+    if width * (k.y1 - k.y0).to_u64() < RAMP * 4 || !(span > 0.0) { return }
+    let steps = (RAMP - 1).to_f32()
+    for i in 1..b.at.len() {
+        let most: f32 = 0.0
+        for c in 0..4u64 { most = std.f32.max(most, (b.colors[i * 4 + c] - b.colors[i * 4 + c - 4]).abs()) }
+        // More than two color steps per entry would show, a hard stop most of all.
+        if most > 0.0 && !(most <= 2.0 * steps * ((b.at[i] - b.at[i - 1]) / span)) { return }
+    }
+    for i in 0..RAMP { b.ramp.push(color_at(mut b, b.at[0] + span * (i.to_f32() / steps))) }
+}
+
+/// The premultiplied color at `t`.
+priv fn color_at(mut b: Brush, t: f32) -> u32 {
+    let n = b.at.len()
+    let i = b.near
+    while i + 1 < n && t >= b.at[i + 1] { i += 1 }
+    while i > 0 && t < b.at[i] { i -= 1 }
+    b.near = i
+    let v = std.simd.f32x4.load_slice(b.colors.view_of(), i * 4)
+    if i + 1 < n && t > b.at[i] {
+        let next = std.simd.f32x4.load_slice(b.colors.view_of(), i * 4 + 4)
+        v += (next - v) * std.simd.f32x4.splat((t - b.at[i]) / (b.at[i + 1] - b.at[i]))
+    }
+    let c = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(v + std.simd.f32x4.splat(0.5)))
+    c[0].to_u32() | (c[1].to_u32() << 8) | (c[2].to_u32() << 16) | (c[3].to_u32() << 24)
+}
+
+/// Places of the pixels `from..to` of a row on a linear gradient that is at `t` at pixel 0.
+@overflow(wrap)
+priv fn slanted_places(mut ts: [f32], from: u64, to: u64, t: f32, step: f32) {
+    let i = from
+    let lanes = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    while i + 4 <= to {
+        let x = std.simd.f32x4.splat(i.to_f32()) + lanes
+        std.simd.f32x4.store_slice(std.simd.f32x4.splat(t) + x * std.simd.f32x4.splat(step), mut ts, i)
+        i += 4
+    }
+    while i < to {
+        ts[i] = t + i.to_f32() * step
+        i += 1
+    }
+}
+
+/// The same for a radial one: pixel 0 is `dx` from the center, `y2` is the row's squared share.
+@overflow(wrap)
+priv fn round_places(mut ts: [f32], from: u64, to: u64, dx: f32, step: f32, y2: f32) {
+    let i = from
+    let lanes = std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0])
+    while i + 4 <= to {
+        let x = (std.simd.f32x4.splat(i.to_f32() + dx) + lanes) * std.simd.f32x4.splat(step)
+        std.simd.f32x4.store_slice(std.simd.f32x4.sqrt(x * x + std.simd.f32x4.splat(y2)), mut ts, i)
+        i += 4
+    }
+    while i < to {
+        let x = (i.to_f32() + dx) * step
+        ts[i] = (x * x + y2).sqrt()
+        i += 1
+    }
+}
+
+/// Looks places up in the ramp, which starts at `first` and has `scale` entries per unit.
+@overflow(wrap)
+priv fn ramp_line(ramp: [u32], ts: [f32], mut line: [u8], from: u64, to: u64, first: f32, scale: f32) {
+    let top = (RAMP - 1).to_f32()
+    let i = from
+    while i + 4 <= to {
+        let v = (std.simd.f32x4.load_slice(ts, i) - std.simd.f32x4.splat(first)) * std.simd.f32x4.splat(scale)
+        let at = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.clamp(v, 0.0, top) + std.simd.f32x4.splat(0.5)))
+        let px = std.simd.u32x4.from_array([ramp[at[0].to_u64()], ramp[at[1].to_u64()], ramp[at[2].to_u64()], ramp[at[3].to_u64()]])
+        std.simd.u32x4.store(px, mut line, i * 4)
+        i += 4
+    }
+    while i < to {
+        let v = std.f32.min(std.f32.max((ts[i] - first) * scale, 0.0), top)
+        std.bytes.store_u32_le_slice(mut line, i * 4, ramp[(v + 0.5).to_u64()])
+        i += 1
+    }
+}
+
+/// Computes pixels `from..to` of the row at `y` into `b.line`.
+priv fn shade_line(mut b: Brush, y: i32, from: u64, to: u64) {
+    let cy = y.to_f32() + 0.5
+    let ts = b.ts.view_of_mut()
+    if b.shade is .Round {
+        let dy = (cy - b.cy) * b.ty
+        round_places(mut ts, from, to, b.x0 + 0.5 - b.cx, b.tx, dy * dy)
+    } else {
+        slanted_places(mut ts, from, to, b.tx * (b.x0 + 0.5) + b.ty * cy + b.t0, b.tx)
+    }
+    if b.ramp.len() > 0 {
+        let line = b.line.view_of_mut()
+        let first = b.at[0]
+        let scale = (RAMP - 1).to_f32() / (b.at[b.at.len() - 1] - first)
+        ramp_line(b.ramp.view_of(), b.ts.view_of(), mut line, from, to, first, scale)
+        return
+    }
+    for i in from..to {
+        let px = color_at(mut b, b.ts[i])
+        let line = b.line.view_of_mut()
+        std.bytes.store_u32_le_slice(mut line, i * 4, px)
+    }
+}
+
+/// Draws a row with the brush. `dst` holds the window's pixels of that row.
+priv fn paint_row(mut b: Brush, y: i32, r: Row, cov: [u8], mut dst: [u8]) {
+    if r.a >= r.d { return }
+    match b.shade {
+        .Plain => (),
+        .Down => { b.color = color_at(mut b, b.tx * (b.x0 + 0.5) + b.ty * (y.to_f32() + 0.5) + b.t0) },
+        .Across => (),
+        .Slanted | .Round => shade_line(mut b, y, r.a, r.d),
+    }
+    if b.shade is .Plain | .Down {
+        paint_flat(r, cov, b.color, mut dst)
+    } else {
+        paint_line(r, cov, b.line.view_of(), b.opaque, mut dst)
+    }
+}
+
+/// Draws a row in one premultiplied color.
+priv fn paint_flat(r: Row, cov: [u8], color: u32, mut dst: [u8]) {
+    over_flat_cov(mut dst[r.a * 4..r.b * 4], cov[r.a..r.b], color)
+    over_flat(mut dst[r.b * 4..r.c * 4], color)
+    over_flat_cov(mut dst[r.c * 4..r.d * 4], cov[r.c..r.d], color)
+}
+
+/// Draws a row of premultiplied pixels.
+priv fn paint_line(r: Row, cov: [u8], line: [u8], opaque: bool, mut dst: [u8]) {
+    over_line_cov(mut dst[r.a * 4..r.b * 4], line[r.a * 4..r.b * 4], cov[r.a..r.b])
+    if opaque {
+        let _ = std.slice.copy_bytes(mut dst[r.b * 4..r.c * 4], line[r.b * 4..r.c * 4])
+    } else {
+        over_line(mut dst[r.b * 4..r.c * 4], line[r.b * 4..r.c * 4])
+    }
+    over_line_cov(mut dst[r.c * 4..r.d * 4], line[r.c * 4..r.d * 4], cov[r.c..r.d])
+}

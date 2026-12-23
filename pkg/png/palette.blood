@@ -1,0 +1,91 @@
+/// Finds out whether an image has few enough colors for a palette.
+namespace png
+
+priv const PALETTE_SLOTS: u64 = 1024
+
+/// Up to 256 colors, found by hash with linear probing.
+pub struct Palette {
+    /// Premultiplied, in order of appearance.
+    colors: Vec<u32>
+    /// Index into `colors` plus one; 0 is free.
+    slots: Vec<u16>
+}
+
+/// The index of `color`, added if new, or 256 if the palette is full.
+@overflow(wrap)
+pub fn Palette.index(mut p: Palette, color: u32) -> u32 {
+    let slot = ((color * 0x9e37_79b1) >> 22).to_u64()
+    while p.slots[slot] != 0 {
+        let at = p.slots[slot].to_u32() - 1
+        if p.colors[at] == color { return at }
+        slot = (slot + 1) & (PALETTE_SLOTS - 1)
+    }
+    let count = p.colors.len().to_u32()
+    if count < 256 {
+        p.colors.push(color)
+        p.slots[slot] = (count + 1).to_u16()
+    }
+    count
+}
+
+/// The colors of an image with rows of `stride` bytes, if there are at most 256.
+@overflow(wrap)
+pub fn Palette.of(image: [u8], stride: u64) -> Option<Palette> {
+    let p = Palette { colors: [], slots: Vec.filled(PALETTE_SLOTS, 0u16) }
+    let start: u64 = 0
+    while start < image.len() {
+        let end = start + stride
+        if start > 0 && equal_rows(image[start..end], image[start - stride..start]) {
+            start = end
+            continue
+        }
+        let up = if start == 0 { 4 } else { stride }
+        if p.index(std.bytes.load_u32_le(image, start)) == 256 { return .None }
+        let at = start + 4
+        while at + 16 <= end {
+            let mask = fresh4(image, at, up)
+            while mask != 0 {
+                if p.index(std.bytes.load_u32_le(image, at + mask.trailing_zeros().to_u64() * 4)) == 256 { return .None }
+                mask &= mask - 1
+            }
+            at += 16
+        }
+        while at < end {
+            if p.index(std.bytes.load_u32_le(image, at)) == 256 { return .None }
+            at += 4
+        }
+        start = end
+    }
+    .Some(move p)
+}
+
+/// Writes the indexes of a row of pixels at `at`.
+@overflow(wrap)
+pub fn Palette.map(mut p: Palette, line: [u8], mut out: [u8], at: u64) {
+    let color = std.bytes.load_u32_le(line, 0)
+    let index = p.index(color).to_u8()
+    let i: u64 = 0
+    let to = at
+    while i + 16 <= line.len() {
+        let same = std.simd.boolx4.bitmask(std.simd.u32x4.load(line, i) == std.simd.u32x4.splat(color))
+        if same == 15 {
+            std.bytes.store_u32_le_slice(mut out, to, index.to_u32() * 0x0101_0101)
+        } else {
+            for k in 0..4u64 {
+                let next = std.bytes.load_u32_le(line, i + k * 4)
+                if next != color {
+                    color = next
+                    index = p.index(color).to_u8()
+                }
+                out[to + k] = index
+            }
+        }
+        i += 16
+        to += 4
+    }
+    while i < line.len() {
+        out[to] = p.index(std.bytes.load_u32_le(line, i)).to_u8()
+        i += 4
+        to += 1
+    }
+}

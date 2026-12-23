@@ -1,0 +1,290 @@
+/// Blurred rounded boxes. The blur is three box filters each way, which together are within one
+/// percent of a Gaussian. Two things keep it cheap: a wide blur is computed on a coarser grid and
+/// interpolated, and where a box is long enough to have a middle that doesn't change, only one
+/// cell of that is kept.
+namespace raster
+
+/// The largest sigma in cells of the grid. Interpolating between cells of a blur this wide is off
+/// by less than a tenth of a color step.
+priv const MAX_SIGMA: f32 = 8.0
+
+/// A box filter over `2 * r + 1` cells plus the share `edge` of the next one on either side.
+@derive(Copy)
+priv struct Filter { r: u64, edge: f32, norm: f32 }
+
+/// The filter with a third of the variance of a Gaussian.
+priv fn new_filter(sigma: f32) -> Filter {
+    let v = sigma * sigma / 3.0
+    let r: u64 = 0
+    while ((r + 1) * (r + 2)).to_f32() / 3.0 <= v { r += 1 }
+    let size = (2 * r + 1).to_f32()
+    let next = ((r + 1) * (r + 1)).to_f32()
+    let edge = size * (v - (r * (r + 1)).to_f32() / 3.0) / (2.0 * (next - v))
+    Filter { r, edge, norm: 1.0 / (size + 2.0 * edge) }
+}
+
+/// Cells that three passes reach across.
+priv fn filter_reach(f: Filter) -> u64 { 3 * (f.r + 1) }
+
+/// One pass along a row. Outside of it is nothing.
+@overflow(wrap)
+priv fn filter_across(src: [f32], mut dst: [f32], f: Filter) {
+    let n = src.len()
+    let sum: f32 = 0.0
+    for i in 0..std.num.min<u64>(f.r, n) { sum += src[i] }
+    for i in 0..n {
+        if i + f.r < n { sum += src[i + f.r] }
+        let before = if i > f.r { src[i - f.r - 1] } else { 0.0f32 }
+        let after = if i + f.r + 1 < n { src[i + f.r + 1] } else { 0.0f32 }
+        dst[i] = (sum + f.edge * (before + after)) * f.norm
+        if i >= f.r { sum -= src[i - f.r] }
+    }
+}
+
+/// Adds `k` times a row to `sums`.
+@overflow(wrap)
+priv fn add_row(mut sums: [f32], row: [f32], k: f32) {
+    let n = sums.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(sums, i) + std.simd.f32x4.load_slice(row, i) * std.simd.f32x4.splat(k)
+        std.simd.f32x4.store_slice(v, mut sums, i)
+        i += 4
+    }
+    while i < n {
+        sums[i] += row[i] * k
+        i += 1
+    }
+}
+
+/// `(sums + edge * (before + after)) * norm`
+@overflow(wrap)
+priv fn finish_row(mut dst: [f32], sums: [f32], before: [f32], after: [f32], f: Filter) {
+    let n = dst.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let ends = std.simd.f32x4.load_slice(before, i) + std.simd.f32x4.load_slice(after, i)
+        let v = (std.simd.f32x4.load_slice(sums, i) + ends * std.simd.f32x4.splat(f.edge)) * std.simd.f32x4.splat(f.norm)
+        std.simd.f32x4.store_slice(v, mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = (sums[i] + f.edge * (before[i] + after[i])) * f.norm
+        i += 1
+    }
+}
+
+/// One pass down the columns of `src`, which has rows of `w`.
+priv fn filter_down(src: [f32], mut dst: [f32], w: u64, h: u64, f: Filter) {
+    let blank: Vec<f32> = Vec.filled(w, 0.0f32)
+    let sums: Vec<f32> = Vec.filled(w, 0.0f32)
+    for y in 0..std.num.min<u64>(f.r, h) { add_row(mut sums.slice_mut(0, w), src[y * w..(y + 1) * w], 1.0) }
+    for y in 0..h {
+        if y + f.r < h { add_row(mut sums.slice_mut(0, w), src[(y + f.r) * w..(y + f.r + 1) * w], 1.0) }
+        let before = if y > f.r { src[(y - f.r - 1) * w..(y - f.r) * w] } else { blank.view_of() }
+        let after = if y + f.r + 1 < h { src[(y + f.r + 1) * w..(y + f.r + 2) * w] } else { blank.view_of() }
+        finish_row(mut dst[y * w..(y + 1) * w], sums.view_of(), before, after, f)
+        if y >= f.r { add_row(mut sums.slice_mut(0, w), src[(y - f.r) * w..(y - f.r + 1) * w], -1.0) }
+    }
+}
+
+/// How the cells of the grid lie along x or y.
+@derive(Copy)
+priv struct Axis {
+    /// Where cell 0 starts, in pixels, and the size of a cell.
+    from: f32
+    cell: f32
+    n: u64
+    /// `skip` cells are left out after `cut`, all with the same value as that one.
+    cut: u64
+    skip: u64
+    /// The ends of the box, in cells.
+    lo: f32
+    hi: f32
+}
+
+/// The cells that matter for pixels `w0..w1` of a box from `lo` to `hi`, with corners that take up
+/// `r0` and `r1` of it.
+priv fn new_axis(lo: f32, hi: f32, r0: f32, r1: f32, w0: i32, w1: i32, cell: f32, reach: u64) -> Axis {
+    let from = w0.to_f32() - (reach + 2).to_f32() * cell
+    let n = ((w1 - w0).to_f32() / cell).ceil().to_u64() + 2 * (reach + 2)
+    let a = (lo - from) / cell
+    let b = (hi - from) / cell
+    let even0 = std.f32.max(a + r0 / cell, 0.0).ceil().to_u64()
+    let even1 = std.f32.min(std.f32.max(b - r1 / cell, 0.0).floor(), n.to_f32()).to_u64()
+    let keep = 2 * reach + 3
+    if even1 <= even0 + keep { return Axis { from, cell, n, cut: n, skip: 0, lo: a, hi: b } }
+    let skip = even1 - even0 - keep
+    Axis { from, cell, n: n - skip, cut: even0 + reach + 1, skip, lo: a, hi: b - skip.to_f32() }
+}
+
+/// The cell whose center is at or before that of pixel `p`, and how far it is to the next.
+priv fn axis_at(x: Axis, p: i32) -> (u64, f32) {
+    let u = std.f32.max((p.to_f32() + 0.5 - x.from) / x.cell - 0.5, 0.0)
+    let i = u.floor()
+    let at = i.to_u64()
+    if at >= x.cut + x.skip { return (std.num.min<u64>(at - x.skip, x.n - 2), u - i) }
+    if at >= x.cut { return (x.cut, 0.0) }
+    (std.num.min<u64>(at, x.n - 2), u - i)
+}
+
+/// A blurred box: how much shadow, from 0 to 255, is in each cell.
+priv struct Blur {
+    down: Axis
+    /// Cells in a row.
+    w: u64
+    cells: Vec<f32>
+    /// The cell of each of the window's columns, and how far that is to the next.
+    at: Vec<u32>
+    part: Vec<f32>
+}
+
+priv fn scaled(c: Corner, k: f32) -> Corner { Corner { rx: c.rx / k, ry: c.ry / k } }
+
+priv fn new_blur(e: Extent, c: Corners, k: Clipper, cell: f32, f: Filter) -> Blur {
+    let reach = filter_reach(f)
+    let across = new_axis(e.x0, e.x1, std.f32.max(c.tl.rx, c.bl.rx), std.f32.max(c.tr.rx, c.br.rx), k.x0, k.x1, cell, reach)
+    let down = new_axis(e.y0, e.y1, std.f32.max(c.tl.ry, c.tr.ry), std.f32.max(c.bl.ry, c.br.ry), k.y0, k.y1, cell, reach)
+    let corners = Corners { tl: scaled(c.tl, cell), tr: scaled(c.tr, cell), br: scaled(c.br, cell), bl: scaled(c.bl, cell) }
+    let shape = new_shape(Extent { x0: across.lo, y0: down.lo, x1: across.hi, y1: down.hi }, corners, 0, across.n.to_i32())
+    let w = across.n
+    let h = down.n
+    let cells: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let other: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    let bytes: Vec<u8> = Vec.filled(w, 0u8)
+    let one: Vec<f32> = Vec.filled(w, 0.0f32)
+    let two: Vec<f32> = Vec.filled(w, 0.0f32)
+    let same = false
+    for y in 0..h {
+        let held = shape.held && y.to_i32() < shape.flat1
+        let row = shape_row(mut shape, y.to_i32())
+        if row.a >= row.d { continue }
+        if !(held && same) {
+            let full = bytes.view_of_mut()
+            expand(row, shape.cov.view_of(), 0, w, mut full)
+            for i in 0..w { one[i] = full[i].to_f32() }
+            filter_across(one.view_of(), mut two.slice_mut(0, w), f)
+            filter_across(two.view_of(), mut one.slice_mut(0, w), f)
+            filter_across(one.view_of(), mut two.slice_mut(0, w), f)
+        }
+        same = true
+        let _ = std.slice.copy_from(mut cells.slice_mut(y * w, (y + 1) * w), two.view_of())
+    }
+    filter_down(cells.view_of(), mut other.slice_mut(0, w * h), w, h, f)
+    filter_down(other.view_of(), mut cells.slice_mut(0, w * h), w, h, f)
+    filter_down(cells.view_of(), mut other.slice_mut(0, w * h), w, h, f)
+    let blur = Blur { down, w, cells: other, at: [], part: [] }
+    for x in k.x0..k.x1 {
+        let (at, part) = axis_at(across, x)
+        blur.at.push(at.to_u32())
+        blur.part.push(part)
+    }
+    blur
+}
+
+/// Writes the shadow in the window's row at `y` to `line`. `mixed` has room for a row of cells.
+@overflow(wrap)
+priv fn blur_row(s: Blur, y: i32, mut mixed: [f32], mut line: [u8]) {
+    let w = s.w
+    let (j, fy) = axis_at(s.down, y)
+    let cells = s.cells.view_of()
+    let _ = std.slice.copy_from(mut mixed, cells[j * w..(j + 1) * w])
+    if fy > 0.0 {
+        scale_row(mut mixed, 1.0 - fy)
+        add_row(mut mixed, cells[(j + 1) * w..(j + 2) * w], fy)
+    }
+    let places = s.at.view_of()
+    let parts = s.part.view_of()
+    for i in 0..line.len() {
+        let at = places[i].to_u64()
+        let v = mixed[at] + (mixed[at + 1] - mixed[at]) * parts[i]
+        line[i] = (v + 0.5).to_u8()
+    }
+}
+
+priv fn scale_row(mut row: [f32], k: f32) {
+    for v in mut row { v *= k }
+}
+
+/// The radius of a corner moved outwards by `by`. A sharp corner stays sharp, and one with a
+/// small radius nearly so, as CSS asks for.
+priv fn grown(c: Corner, by: f32) -> Corner {
+    let r = c.rx
+    if !(r > 0.0) || r + by <= 0.0 { return round_corner(0.0) }
+    if by <= r { return round_corner(r + by) }
+    let short = 1.0 - r / by
+    round_corner(r + by * (1.0 - short * short * short))
+}
+
+/// A `box-shadow` of the box `rect`, not drawn under it. `blur` is the CSS radius, twice the
+/// Gaussian's sigma.
+pub fn Canvas.shadow(mut c: Canvas, clip: view Clip, rect: base.Rect, radii: Radii, x: f32, y: f32, blur: f32, spread: f32, color: base.Color, inset: bool) {
+    if color.a == 0 || x.is_nan() || y.is_nan() || spread.is_nan() { return }
+    let .Some(e) = edges(rect) else { return }
+    let corners = fit_radii(radii, e)
+    let out = limited(if inset { -spread } else { spread })
+    let shape = Extent { x0: e.x0 + limited(x) - out, y0: e.y0 + limited(y) - out, x1: e.x1 + limited(x) + out, y1: e.y1 + limited(y) + out }
+    let round = Corners { tl: grown(corners.tl, out), tr: grown(corners.tr, out), br: grown(corners.br, out), bl: grown(corners.bl, out) }
+    let some = shape.x1 > shape.x0 && shape.y1 > shape.y0
+    if !some && !inset { return }
+    let sigma = positive(blur) / 2.0
+    let cell = std.f32.max(sigma / MAX_SIGMA, 1.0)
+    let filter = new_filter(sigma / cell)
+    // Below this the blur would move less than half a color step into the next pixel.
+    let sharp = sigma < 0.05
+    let reach = if sharp { 0.0f32 } else { filter_reach(filter).to_f32() * cell + cell }
+    let area = if inset { e } else { Extent { x0: shape.x0 - reach, y0: shape.y0 - reach, x1: shape.x1 + reach, y1: shape.y1 + reach } }
+    let k = new_clipper(c.w, c.h, clip, area)
+    if clipper_empty(k) { return }
+    let width = (k.x1 - k.x0).to_u64()
+    let boxed = new_shape(e, corners, k.x0, k.x1)
+    // One of these, or neither if the shadow's box is empty.
+    let hard: Vec<Shape> = []
+    let soft: Vec<Blur> = []
+    if some && sharp { hard.push(new_shape(shape, round, k.x0, k.x1)) }
+    if some && !sharp { soft.push(new_blur(shape, round, k, cell, filter)) }
+    let mixed: Vec<f32> = Vec.filled(if soft.len() > 0 { soft[0].w } else { 0 }, 0.0f32)
+    let line: Vec<u8> = Vec.filled(width, 0u8)
+    let scratch: Vec<u8> = Vec.filled(width, 0u8)
+    let px = premultiplied(color)
+    let last_place = (std.u64.MAX, 0.0f32)
+    for py in k.y0..k.y1 {
+        let b = shape_row(mut boxed, py)
+        if inset && b.a >= b.d { continue }
+        let shadow = line.view_of_mut()
+        if hard.len() > 0 {
+            let row = shape_row(mut hard[0], py)
+            expand(row, hard[0].cov.view_of(), 0, width, mut shadow)
+        } else if soft.len() > 0 {
+            let place = axis_at(soft[0].down, py)
+            if place.0 != last_place.0 || place.1 != last_place.1 {
+                let cells = mixed.view_of_mut()
+                blur_row(soft[0], py, mut cells, mut shadow)
+                last_place = place
+            }
+        }
+        let cov = scratch.view_of_mut()
+        let left = partial(0, width)
+        let right = NOTHING
+        if inset {
+            left = partial(b.a, b.d)
+            expand(b, boxed.cov.view_of(), b.a, b.d, mut cov)
+            for i in b.a..b.d { cov[i] = times(cov[i], 255 - line[i]) }
+        } else {
+            if b.b < b.c {
+                left = partial(0, b.b)
+                right = partial(b.c, width)
+            }
+            for part in [left, right] {
+                copy_common(mut cov, line.view_of(), part.a, part.d, 0, width)
+                cut_out(b, boxed.cov.view_of(), part.a, part.d, mut cov)
+            }
+        }
+        left = clip_row(mut k, py, left, mut cov)
+        right = clip_row(mut k, py, right, mut cov)
+        let (from, to) = row_bytes(c.w, py, k.x0, k.x1)
+        let dst = c.pixels.slice_mut(from, to)
+        paint_flat(left, scratch.view_of(), px, mut dst)
+        paint_flat(right, scratch.view_of(), px, mut dst)
+    }
+}

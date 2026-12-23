@@ -1,0 +1,142 @@
+/// From the bytes of an element to the characters it shows: `text-transform` and `white-space`.
+namespace text
+
+/// How [[Paragraph.new]] is told of a `<br>`.
+pub const LINE_SEPARATOR: u32 = 0x2028
+
+/// Characters after `text-transform` and white space collapsing, and the span each came from.
+priv struct Source {
+    chars: Vec<u32>
+    span: Vec<u32>
+    /// Whether spaces and tabs collapse, and whether newlines stay.
+    collapse: bool
+    newlines: bool
+    /// The white space being collapsed has a newline in it.
+    broken: bool
+    /// Inside a word, for `capitalize`; `middle` after an apostrophe or dot that may be in one.
+    word: bool
+    middle: bool
+    /// The last character is a final sigma, unless a letter follows.
+    sigma: bool
+}
+
+pub fn Source.new(text: [u8], spans: [Span], white_space: base.WhiteSpace) -> Source {
+    let s = Source {
+        chars: Vec.with_capacity(text.len()), span: Vec.with_capacity(text.len()),
+        collapse: white_space is .Normal | .NoWrap | .PreLine, newlines: white_space is .Pre | .PreWrap | .PreLine,
+        broken: false, word: false, middle: false, sigma: false,
+    }
+    let cased = false
+    for span in spans {
+        if span.style.transform != base.TextTransform.None { cased = true }
+    }
+    for i in 0..spans.len() {
+        let end = std.num.min<u64>(spans[i].end.to_u64(), text.len())
+        let start = std.num.min<u64>(spans[i].start.to_u64(), end)
+        let decoded = std.text.from_utf8_lossy(text[start..end])
+        for c in decoded.chars() {
+            if is_control(c) && c != '\t' && c != '\n' { continue }
+            if cased { s.push_cased(c, spans[i].style.transform, i.to_u32()) } else { s.push(c, i.to_u32()) }
+        }
+    }
+    if s.collapse && s.last() == ' ' { s.drop_last() }
+    s
+}
+
+/// The last character so far, 0 if there is none.
+pub fn Source.last(s: Source) -> u32 { if s.chars.len() > 0 { s.chars[s.chars.len() - 1] } else { 0 } }
+
+pub fn Source.drop_last(mut s: Source) {
+    let n = s.chars.len()
+    if n > 0 {
+        s.chars.truncate(n - 1)
+        s.span.truncate(n - 1)
+    }
+}
+
+pub fn Source.push(mut s: Source, c: u32, span: u32) {
+    let kept = c
+    if c == LINE_SEPARATOR {
+        // `<br>`: a newline that no `white-space` turns into a space.
+        s.broken = false
+        if s.collapse && s.last() == ' ' { s.drop_last() }
+        kept = '\n'
+    } else if c == ' ' || c == '\t' || c == '\n' {
+        if c == '\n' && s.newlines {
+            if s.collapse && s.last() == ' ' { s.drop_last() }
+        } else if s.collapse {
+            if c == '\n' { s.broken = true }
+            let last = s.last()
+            if last == 0 || last == ' ' || last == '\n' { return }
+            kept = ' '
+        }
+    } else if s.broken {
+        s.broken = false
+        let n = s.chars.len()
+        if n >= 2 && s.chars[n - 1] == ' ' && joins_lines(s.chars[n - 2], c) { s.drop_last() }
+    }
+    s.chars.push(kept)
+    s.span.push(span)
+}
+
+pub fn Source.push_cased(mut s: Source, c: u32, transform: base.TextTransform, span: u32) {
+    let letter = is_letter(c)
+    let mark = c >= 0x300 && std.text.char_width(std.text.Char(c)) == 0
+    if s.sigma && !mark {
+        s.sigma = false
+        let n = s.chars.len()
+        if letter && n > 0 && s.chars[n - 1] == 0x3c2 { s.chars[n - 1] = 0x3c3 }
+    }
+    let starts = letter && !s.word && !s.middle
+    let inside = s.word
+    if letter || is_digit(c) {
+        s.word = true
+        s.middle = false
+    } else if !mark {
+        s.middle = s.word && (c == '\'' || c == 0x2019 || c == '.')
+        s.word = c == '_'
+    }
+    match transform {
+        .None => s.push(c, span),
+        .Uppercase => s.push_upper(c, span),
+        .Capitalize => if starts { s.push_upper(c, span) } else { s.push(c, span) },
+        .Lowercase => {
+            if c == 0x130 {
+                s.push('i', span)
+                s.push(0x307, span)
+            } else if c == 0x3a3 && inside {
+                s.push(0x3c2, span)
+                s.sigma = true
+            } else {
+                s.push(std.text.lower_char(std.text.Char(c)), span)
+            }
+        }
+    }
+}
+
+/// Uppercase, including the letters that become two or three.
+pub fn Source.push_upper(mut s: Source, c: u32, span: u32) {
+    let (a, b, d): (u32, u32, u32) = match c {
+        0xdf => ('S', 'S', 0),
+        0x149 => (0x2bc, 'N', 0),
+        0x1f0 => ('J', 0x30c, 0),
+        0x390 => (0x399, 0x308, 0x301),
+        0x3b0 => (0x3a5, 0x308, 0x301),
+        0x587 => (0x535, 0x552, 0),
+        0xfb00 => ('F', 'F', 0),
+        0xfb01 => ('F', 'I', 0),
+        0xfb02 => ('F', 'L', 0),
+        0xfb03 => ('F', 'F', 'I'),
+        0xfb04 => ('F', 'F', 'L'),
+        0xfb05 => ('S', 'T', 0),
+        0xfb06 => ('S', 'T', 0),
+        _ => (0, 0, 0),
+    }
+    if a == 0 {
+        s.push(std.text.upper_char(std.text.Char(c)), span)
+        return
+    }
+    s.push(a, span)
+    s.push(b, span)
+    if d != 0 { s.push(d, span) }
+}

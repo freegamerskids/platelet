@@ -1,0 +1,263 @@
+namespace font
+
+/// A file of this package or the workspace, whichever of their folders the tests run in.
+priv fn load(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for root in ["", "../../"] {
+        let full = "$root$path"
+        if std.sys.Fs.exists(full)? { return std.sys.Fs.read(full)? }
+    }
+    std.sys.Fs.read(path)?
+}
+
+priv fn load_font(name: str) -> Font needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let folder = if name.starts_with("odd") { "pkg/font/testdata" } else { "fixtures/fonts" }
+    Font.open(load("$folder/$name")?)?
+}
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+priv fn verb_name(v: base.Verb) -> str {
+    match v { .Move => "M", .Line => "L", .Quad => "Q", .Cubic => "C", .Close => "Z" }
+}
+
+/// Compares with lines written by testdata/outlines.py; returns how many there were.
+priv fn check_outlines(text: str, extension: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error, Malformed, std.Overflow } {
+    let name = ""
+    let f = load_font("odd.ttf")?
+    let path = base.Path.new()
+    let lines: u64 = 0
+    for line in text.lines() {
+        let fields = line.split(" ")
+        if fields[0] != name {
+            name = fields[0].clone()
+            f = load_font(name.replace(".ttf", extension))?
+        }
+        let at = f.coords(std.num.parse_f64(fields[1])?.to_f32())
+        let glyph = std.num.parse_u64(fields[2])?.to_u32()
+        let where_at = "$name ${fields[1]} ${fields[2]}"
+        // The reference rounds advances.
+        let advance = std.num.parse_f64(fields[3])?.to_f32()
+        if !near(f.advance(glyph, at), advance, 0.51) { std.test.fail_msg("$where_at: advance ${f.advance(glyph, at)}, not $advance") }
+        path.clear()
+        f.outline(glyph, at, mut path)
+        let verbs = ""
+        for v in path.verbs { verbs.push(verb_name(v)) }
+        if verbs == "" { verbs = "-" }
+        if verbs != fields[4] { std.test.fail_msg("$where_at: $verbs, not ${fields[4]}") }
+        let count = if fields[5] == "" { 0u64 } else { fields.len() - 5 }
+        if path.points.len() != count { std.test.fail_msg("$where_at: ${path.points.len()} numbers, not $count"); continue }
+        for i in 0..count {
+            let want = std.num.parse_f64(fields[5 + i])?.to_f32()
+            if !near(path.points[i], want, 0.51) { std.test.fail_msg("$where_at: point $i is ${path.points[i]}, not $want"); break }
+        }
+        lines += 1
+    }
+    lines
+}
+
+test "outlines and advances at five weights are those of fontTools" {
+    provide { std.sys.SystemFs } {
+        let text = load("pkg/font/testdata/outlines.txt")?.to_str()?
+        assert check_outlines(text, ".ttf")? == 105
+        assert check_outlines(text, ".woff2")? == 105
+    }
+}
+
+test "a WOFF2 has the characters, advances and outlines of its TTF" {
+    provide { std.sys.SystemFs } {
+        for name in ["inter-latin-wght-normal", "inter-latin-ext-wght-normal", "anybody-latin-wght-normal", "odd"] {
+            let ttf = load_font("$name.ttf")?
+            let woff2 = load_font("$name.woff2")?
+            let at = ttf.coords(720.0)
+            let a = base.Path.new()
+            let b = base.Path.new()
+            assert ttf.glyph_count == woff2.glyph_count
+            for glyph in 0..ttf.glyph_count {
+                a.clear()
+                b.clear()
+                ttf.outline(glyph, at, mut a)
+                woff2.outline(glyph, at, mut b)
+                assert a.points == b.points && a.verbs == b.verbs && ttf.advance(glyph, at) == woff2.advance(glyph, at)
+            }
+            for ch in 0..0x1_f700u32 { assert ttf.glyph(ch) == woff2.glyph(ch) }
+        }
+    }
+}
+
+test "characters find their glyphs in cmap formats 4 and 12" {
+    provide { std.sys.SystemFs } {
+        let inter = load_font("inter-latin-wght-normal.woff2")?
+        for (ch, id) in [(0x41u32, 2u32), (0xc4, 3), (0x20, 461), (0x2014, 346), (0x20ac, 257), (0x2122, 398), (0x101, 0), (0x1f600, 0), (0xffff_ffff, 0)] {
+            assert inter.glyph(ch) == id
+        }
+        let odd = load_font("odd.ttf")?
+        assert odd.cmap_kind == .Groups
+        assert odd.glyph(0x41) == 1 && odd.glyph(0x1f600) == 6 && odd.glyph(0x1f601) == 0
+    }
+}
+
+test "names, weights and slant" {
+    provide { std.sys.SystemFs } {
+        let inter = load_font("inter-latin-wght-normal.woff2")?
+        assert inter.family() == "Inter"
+        assert inter.weights() == (100.0, 900.0)
+        assert !inter.is_italic()
+        // In Mac Roman.
+        let odd = load_font("odd.ttf")?
+        assert odd.family() == "Café Odd"
+        assert odd.weights() == (200.0, 900.0)
+        assert odd.is_italic()
+    }
+}
+
+test "weights are clamped to the axis and corrected by avar" {
+    provide { std.sys.SystemFs } {
+        let inter = load_font("inter-latin-wght-normal.ttf")?
+        for (weight, want) in [(1.0f32, -1.0f32), (100.0, -1.0), (250.0, -0.5), (400.0, 0.0), (650.0, 0.44998), (800.0, 0.76002), (900.0, 1.0), (1000.0, 1.0)] {
+            assert near(inter.coords(weight).values[0], want, 0.0001)
+        }
+        assert inter.coords(std.f32.NAN).values[0] == 0.0
+        let anybody = load_font("anybody-latin-wght-normal.ttf")?
+        for (weight, want) in [(100.0f32, 0.0f32), (250.0, 0.18933), (400.0, 0.41913), (650.0, 0.6673)] {
+            assert near(anybody.coords(weight).values[0], want, 0.0001)
+        }
+        // `wdth` comes first here and stays at its default.
+        let odd = load_font("odd.ttf")?.coords(600.0)
+        assert odd.values.len() == 2 && odd.values[0] == 0.0 && odd.values[1] == 0.5
+    }
+}
+
+test "metrics follow the weight" {
+    provide { std.sys.SystemFs } {
+        let inter = load_font("inter-latin-wght-normal.ttf")?
+        for (weight, position, thickness) in [(100.0f32, -395.0f32, 46.0f32), (400.0, -348.0, 140.0), (650.0, -327.3, 181.4)] {
+            let m = inter.metrics(inter.coords(weight))
+            assert m.units_per_em == 2048.0 && m.ascent == 1984.0 && m.descent == -494.0 && m.line_gap == 0.0
+            assert near(m.underline_position, position, 0.06) && near(m.underline_thickness, thickness, 0.06)
+        }
+        // Only the Windows metrics are set.
+        let odd = load_font("odd.ttf")?
+        let m = odd.metrics(odd.coords(300.0))
+        assert m.ascent == 900.0 && m.descent == -250.0 && m.underline_position == -120.0
+    }
+}
+
+/// Renames a table so that the font no longer has it.
+priv fn without(move data: Vec<u8>, tag: [u8]) -> Vec<u8> {
+    for i in 0..u16_at(data, 4).to_u64() {
+        let at = 12 + i * 16
+        if data.view_of()[at..at + 4].eq(tag) { data[at] = '?' }
+    }
+    data
+}
+
+test "without HVAR the phantom points give the same advances" {
+    provide { std.sys.SystemFs } {
+        let bytes = load("fixtures/fonts/inter-latin-wght-normal.ttf")?
+        let whole = Font.open(bytes)?
+        let bare = Font.open(without(move bytes, b"HVAR"))?
+        for weight in [100.0f32, 650.0, 900.0] {
+            let at = whole.coords(weight)
+            for glyph in 0..whole.glyph_count { assert near(bare.advance(glyph, at), whole.advance(glyph, at), 0.51) }
+        }
+    }
+}
+
+test "region scalars give the same deltas as separate lookups" {
+    provide { std.sys.SystemFs } {
+        let f = load_font("inter-latin-wght-normal.ttf")?
+        let at = f.coords(650.0)
+        let mvar = f.table(b"MVAR")
+        let store = mvar[u16_at(mvar, 10).to_u64()..]
+        let scalars: Vec<f32> = []
+        region_scalars(store, at, mut scalars)
+        // Row 1 is the underline position's.
+        assert near(store_delta(store, scalars, 0, 1), 20.699, 0.001)
+        assert near(Font.item_delta(store, 0, 1, at), 20.699, 0.001)
+        assert store_delta(store, scalars, 0xffff, 0xffff) == 0.0
+        assert Font.item_delta(store, 0xffff, 0xffff, at) == 0.0
+    }
+}
+
+priv fn open_error(data: [u8]) -> Option<Error> {
+    let result: Result<Font, Error> = try { .Ok(Font.open(data)?) } catch { e => .Err(e) }
+    match result { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "other formats are refused" {
+    assert open_error(b"") == .Some(.Malformed)
+    assert open_error(b"<!DOCTYPE html>") == .Some(.Malformed)
+    assert open_error(b"OTTO\x00\x01\x00\x00") == .Some(.Unsupported)
+    assert open_error(b"ttcf\x00\x01\x00\x00") == .Some(.Unsupported)
+    assert open_error(b"wOFF\x00\x01\x00\x00") == .Some(.Unsupported)
+    assert open_error(b"wOF2\x00\x01\x00\x00") == .Some(.Malformed)
+}
+
+/// Calls everything on the font and adds up what it says, so that no call can be left out.
+priv fn exercise(data: [u8], glyphs: u32) -> f32 fails { Error } {
+    let f = Font.open(data)?
+    let (light, heavy) = f.weights()
+    let sum = light + heavy + f.family().len().to_f32()
+    if f.is_italic() { sum += 1.0 }
+    let path = base.Path.new()
+    for weight in [100.0f32, 480.0, 900.0] {
+        let at = f.coords(weight)
+        let m = f.metrics(at)
+        sum += m.units_per_em + m.ascent + m.descent + m.line_gap + m.underline_position + m.underline_thickness
+        for ch in [0x20u32, 0x41, 0xc4, 0x67, 0x2014, 0x1f600] { sum += f.advance(f.glyph(ch), at) }
+        for i in 0..glyphs {
+            // The whole range for small fonts, a sample for large ones, and a glyph past the end.
+            let glyph = if f.glyph_count <= glyphs { i } else { i * (f.glyph_count / glyphs) }
+            sum += f.advance(glyph, at)
+            path.clear()
+            f.outline(glyph, at, mut path)
+            for v in path.points { sum += v }
+        }
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+/// Cuts the file short, and flips bits in it: some anywhere, some in the first `front` bytes.
+priv fn check_damaged(name: str, front: u64, glyphs: u32, variants: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, Error } {
+    let folder = if name.starts_with("odd") { "pkg/font/testdata" } else { "fixtures/fonts" }
+    let good = load("$folder/$name")?
+    assert exercise(good, glyphs)?.is_finite()
+    let random: u64 = 0x9e37_79b9_7f4a_7c15
+    let opened: u64 = 0
+    for i in 0..variants {
+        let data = good.clone()
+        if i % 4 == 0 {
+            data.truncate(good.len() * (i / 4) * 4 / variants)
+        } else {
+            let range = if i % 4 == 1 { std.num.min<u64>(front, data.len()) } else { data.len() }
+            for _ in 0..1 + i % 5 {
+                let at = next_random(mut random) % range
+                data[at] = data[at] ^ (next_random(mut random) >> 56).to_u8()
+            }
+        }
+        if (try exercise(data, glyphs)) is .Ok(sum) {
+            assert sum.is_finite()
+            opened += 1
+        }
+    }
+    // Otherwise this only tests the directory.
+    assert opened > variants / 10 || name.starts_with("inter-latin-wght-normal.woff2")
+}
+
+test "damaged files never trap" {
+    provide { std.sys.SystemFs } {
+        check_damaged("odd.ttf", 200, 10, 600)?
+        // Its Brotli stream is uncompressed, so the damage reaches the transformed tables.
+        check_damaged("odd.woff2", 400, 10, 600)?
+        check_damaged("inter-latin-wght-normal.ttf", 400, 12, 100)?
+        check_damaged("inter-latin-wght-normal.woff2", 400, 12, 100)?
+    }
+}

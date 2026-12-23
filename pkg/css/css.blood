@@ -1,0 +1,259 @@
+/// Parses stylesheets and computes each node's style.
+namespace css
+
+/// Declarations with the same selectors. Rules from [[USER_AGENT]] have `author` unset.
+@derive(Copy)
+priv struct Rule { list: Span, customs: Span, media: u32, author: bool, important: bool }
+
+/// A parsed stylesheet, reusable for any number of trees.
+pub struct Sheet {
+    pub skipped: Vec<str>
+    priv tokens: Tokens
+    priv declarations: Declarations
+    priv rules: Vec<Rule>
+    priv selectors: Selectors
+    /// The selectors of every rule, in source order.
+    priv list: Vec<Selector>
+    priv index: Index
+    priv medias: Vec<Media>
+    priv queries: Vec<Query>
+}
+
+/// Never fails: as in browsers, what it doesn't understand is skipped (see [[Sheet.ignored]]).
+pub fn Sheet.parse(text: [u8]) -> Sheet {
+    let s = Sheet {
+        skipped: [], tokens: Tokens.new(), declarations: Declarations.new(), rules: [], selectors: Selectors.new(), list: [],
+        index: Index { keys: [], heads: [], anywhere: NO_NODE }, medias: [], queries: [],
+    }
+    let defaults = s.tokens.scan(USER_AGENT)
+    s.read_rules(defaults, NO_MEDIA, false, 0)
+    let source = s.tokens.scan(text)
+    s.read_rules(source, NO_MEDIA, true, 0)
+    s.index = Index.of(mut s.list, s.selectors)
+    s
+}
+
+/// The declarations, selectors and at-rules that were skipped, for the host to show.
+pub fn Sheet.ignored(s: Sheet) -> [str] { s.skipped.view_of() }
+
+/// One per node; a text node has its parent's inherited values.
+pub struct Styles { pub of: Vec<Style>,
+    /// Every distinct `font-family` list. The first is empty: the initial value.
+    pub families: Vec<Vec<str>> }
+
+/// Runs the cascade. `viewport` is for `vw`, `vh` and `rem` (16 px unless the root sets a size).
+pub fn Sheet.compute(s: Sheet, tree: Tree, viewport: base.Size) -> Styles { cascade(s, tree, viewport) }
+
+/// Enough to see what is wrong with a stylesheet.
+priv const MAX_SKIPPED: u64 = 200
+priv const MAX_SKIPPED_BYTES: u64 = 200
+priv const MAX_BLOCKS: u32 = 16
+
+/// Notes the source from one token up to another, once. Notes nothing past `limit` entries.
+priv fn report(mut skipped: Vec<str>, tokens: Tokens, from: u64, to: u64, limit: u64) {
+    if skipped.len() >= limit || from >= to { return }
+    let last = to
+    while last > from + 1 && tokens.list[last - 1].kind is .Space | .Semicolon { last -= 1 }
+    let start = tokens.list[from].at.to_u64()
+    // Tokens cover the source without gaps, except for comments.
+    let end = if last < tokens.list.len() { tokens.list[last].at.to_u64() } else { tokens.source_end }
+    let full = end
+    end = std.num.min<u64>(end, start + MAX_SKIPPED_BYTES)
+    // Don't cut a character in two.
+    while end < full && end > start && (tokens.bytes[end] & 0xC0) == 0x80 { end -= 1 }
+    let text = std.text.from_utf8_lossy(tokens.bytes.view_of()[start..end]).trim()
+    if end < full { text.push("…") }
+    if !text.is_empty() && !skipped.contains(text) { skipped.push(move text) }
+}
+
+/// What values are checked against while parsing; the numbers don't matter.
+priv const ANY_CONTEXT: Context = Context { em: 16.0, rem: 16.0, vw: 10.0, vh: 10.0, color: base.BLACK }
+
+priv fn Sheet.read_rules(mut s: Sheet, span: Span, media: u32, author: bool, depth: u32) {
+    let i = span.from.to_u64()
+    let end = span.to.to_u64()
+    while i < end {
+        let first = s.tokens.list[i]
+        if first.kind is .Space | .Cdo {
+            i += 1
+            continue
+        }
+        let is_at = first.kind == TokenKind.At
+        let j = i
+        while j < end {
+            let kind = s.tokens.list[j].kind
+            if kind == TokenKind.OpenCurly || (is_at && kind == TokenKind.Semicolon) { break }
+            j = s.tokens.after(j)
+        }
+        let has_block = j < end && s.tokens.list[j].kind == TokenKind.OpenCurly
+        let block = if has_block { Span { from: j.to_u32() + 1, to: s.tokens.list[j].mate } } else { Span { from: 0, to: 0 } }
+        if is_at {
+            let name = first.text(s.tokens.bytes)
+            if has_block && depth < MAX_BLOCKS && is_word(name, "media") {
+                if s.read_media(Span { from: i.to_u32() + 1, to: j.to_u32() }, media) is .Some(inner) {
+                    s.read_rules(block, inner, author, depth + 1)
+                } else {
+                    report(mut s.skipped, s.tokens, i, j, MAX_SKIPPED)
+                }
+            } else if !is_word(name, "charset") {
+                report(mut s.skipped, s.tokens, i, j, MAX_SKIPPED)
+            }
+        } else if has_block && s.read_selectors(Span { from: i.to_u32(), to: j.to_u32() }) {
+            let list = s.declarations.list.len().to_u32()
+            let customs = s.declarations.customs.len().to_u32()
+            read_declarations(s.tokens, block, mut s.declarations, mut s.skipped, MAX_SKIPPED)
+            let rule = Rule {
+                list: Span { from: list, to: s.declarations.list.len().to_u32() },
+                customs: Span { from: customs, to: s.declarations.customs.len().to_u32() },
+                media, author, important: false,
+            }
+            for k in rule.list.from..rule.list.to { rule.important = rule.important || s.declarations.list[k].important }
+            for k in rule.customs.from..rule.customs.to { rule.important = rule.important || s.declarations.customs[k].important }
+            s.rules.push(rule)
+        } else if !has_block {
+            report(mut s.skipped, s.tokens, i, end, MAX_SKIPPED)
+        }
+        i = if j < end { s.tokens.after(j) } else { end }
+    }
+}
+
+/// Reads the selectors of the rule about to be added. Reports those that can't match, and returns
+/// whether any is left.
+priv fn Sheet.read_selectors(mut s: Sheet, prelude: Span) -> bool {
+    let before = s.list.len()
+    let rule = s.rules.len().to_u32()
+    let at = prelude.from
+    while at < prelude.to {
+        let p = Parser.new(s.tokens, Span { from: at, to: prelude.to }, ANY_CONTEXT)
+        let read = try p.selector(mut s.selectors, rule)
+        let partial = p.partial
+        let more = p.take(.Comma)
+        let stop = p.at.to_u32()
+        let bad = read is .Err(_) || (!more && !p.done()) || (more && p.done())
+        if bad {
+            // One invalid selector makes the whole rule invalid.
+            s.list.truncate(before)
+            report(mut s.skipped, s.tokens, prelude.from.to_u64(), prelude.to.to_u64(), MAX_SKIPPED)
+            return false
+        }
+        if partial { report(mut s.skipped, s.tokens, at.to_u64(), (if more { stop - 1 } else { prelude.to }).to_u64(), MAX_SKIPPED) }
+        if read is .Ok(selector) && !never_matches(s.selectors, selector) { s.list.push(selector) }
+        at = if more { stop } else { prelude.to }
+    }
+    s.list.len() > before
+}
+
+priv fn never_matches(s: Selectors, selector: Selector) -> bool {
+    for i in selector.compounds.from..selector.compounds.to {
+        for k in s.compounds[i].simples.from..s.compounds[i].simples.to {
+            if s.simples[k] == Simple.Never { return true }
+        }
+    }
+    false
+}
+
+/// The condition between `@media` and its block, or `.None` if no query is supported.
+priv fn Sheet.read_media(mut s: Sheet, prelude: Span, parent: u32) -> Option<u32> {
+    let from = s.queries.len().to_u32()
+    let p = Parser.new(s.tokens, prelude, ANY_CONTEXT)
+    let partial = false
+    let all = p.done()
+    while !p.done() {
+        if (try p.media_query()) is .Ok(q) && (p.is_next(.Comma) || p.done()) {
+            s.queries.push(q)
+        } else {
+            // An unknown query is false, and doesn't affect the others.
+            partial = true
+            while !p.done() && !p.is_next(.Comma) { p.at = std.num.max<u64>(p.at + 1, p.tokens[p.at].mate.to_u64() + 1) }
+        }
+        if !p.take(.Comma) { break }
+    }
+    let to = s.queries.len().to_u32()
+    if to == from && !all { return .None }
+    if partial { report(mut s.skipped, s.tokens, prelude.from.to_u64() - 1, prelude.to.to_u64(), MAX_SKIPPED) }
+    s.medias.push(Media { queries: Span { from, to }, parent })
+    .Some(s.medias.len().to_u32() - 1)
+}
+
+/// Reads the declarations in a block or `style` attribute.
+priv fn read_declarations(tokens: Tokens, span: Span, mut out: Declarations, mut skipped: Vec<str>, limit: u64) {
+    let i = span.from.to_u64()
+    let end = span.to.to_u64()
+    while i < end {
+        let first = tokens.list[i]
+        if first.kind is .Space | .Semicolon {
+            i += 1
+            continue
+        }
+        let colon = i + 1
+        while colon < end && tokens.list[colon].kind == TokenKind.Space { colon += 1 }
+        let is_named = first.kind == TokenKind.Ident && colon < end && tokens.list[colon].kind == TokenKind.Colon
+        let name = first.text(tokens.bytes)
+        let is_custom = is_named && name.len() > 2 && name[0] == '-' && name[1] == '-'
+        let j = i
+        let nested = false
+        while j < end && tokens.list[j].kind != TokenKind.Semicolon {
+            // A block that isn't a custom property's value belongs to a nested rule, which ends there.
+            nested = !is_custom && tokens.list[j].kind == TokenKind.OpenCurly
+            if nested { break }
+            j = tokens.after(j)
+        }
+        let good = false
+        if is_named && !nested {
+            let value = trim(tokens, colon + 1, j)
+            let important = take_important(tokens, mut value)
+            let (valid, has_var) = scan_value(tokens, value)
+            if valid && is_custom {
+                out.customs.push(Custom { name: name_hash(name[2..], false), important, span: value, has_var })
+                good = true
+            } else if valid && find_property(name) is .Some(target) {
+                if has_var {
+                    // Only an element can tell what this sets; see [[Value.Pending]].
+                    let raw = out.raws.len().to_u32()
+                    out.raws.push(Raw { target, span: value })
+                    for prop in longhands(target) { out.list.push(Declaration { prop, important, value: .Pending(raw) }) }
+                    good = true
+                } else {
+                    let p = Parser.new(tokens, value, ANY_CONTEXT)
+                    good = (try p.declaration(target, important, mut out.list)) is .Ok(_) && !p.partial
+                }
+            }
+        }
+        if !good { report(mut skipped, tokens, i, j, limit) }
+        i = if j < end { tokens.after(j) } else { end }
+    }
+}
+
+priv fn trim(tokens: Tokens, from: u64, to: u64) -> Span {
+    let a = from
+    let b = to
+    while a < b && tokens.list[a].kind == TokenKind.Space { a += 1 }
+    while b > a && tokens.list[b - 1].kind == TokenKind.Space { b -= 1 }
+    Span { from: a.to_u32(), to: b.to_u32() }
+}
+
+/// Cuts `!important` off the end of a value.
+priv fn take_important(tokens: Tokens, mut value: Span) -> bool {
+    if value.to - value.from < 2 { return false }
+    let last = tokens.list[value.to - 1]
+    if last.kind != TokenKind.Ident || !is_word(last.text(tokens.bytes), "important") { return false }
+    let rest = trim(tokens, value.from.to_u64(), value.to.to_u64() - 1)
+    if rest.to == rest.from { return false }
+    let mark = tokens.list[rest.to - 1]
+    if mark.kind != TokenKind.Delim || mark.ch != '!' { return false }
+    value = trim(tokens, value.from.to_u64(), rest.to.to_u64() - 1)
+    true
+}
+
+/// Whether a value could be valid at all, and whether it contains `var()`.
+priv fn scan_value(tokens: Tokens, value: Span) -> (bool, bool) {
+    let has_var = false
+    for i in value.from..value.to {
+        let token = tokens.list[i]
+        if token.kind == TokenKind.Bad || (token.closes() && token.mate == i) { return (false, false) }
+        has_var = has_var || is_var(token, tokens.bytes)
+    }
+    (true, has_var)
+}
+
+priv fn is_var(token: Token, bytes: [u8]) -> bool { token.kind == TokenKind.Function && is_word(token.text(bytes), "var") }

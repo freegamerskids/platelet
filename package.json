@@ -1,0 +1,62 @@
+{
+  "name": "platelet",
+  "version": "0.1.0",
+  "description": "Render JSX and CSS to PNG for Open Graph cards and embeds in Node.js, browsers and Cloudflare Workers.",
+  "author": "freegamerskids",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/freegamerskids/platelet.git"
+  },
+  "homepage": "https://github.com/freegamerskids/platelet#readme",
+  "bugs": {
+    "url": "https://github.com/freegamerskids/platelet/issues"
+  },
+  "keywords": ["cloudflare-workers", "css", "image", "jsx", "og-image", "open-graph", "png", "react", "wasm"],
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./response": {
+      "types": "./dist/response.d.ts",
+      "default": "./dist/response.js"
+    },
+    "./platelet.wasm": {
+      "types": "./js/platelet.wasm.d.ts",
+      "default": "./js/platelet.wasm"
+    }
+  },
+  "files": ["dist/*.js", "dist/*.d.ts", "js/platelet.wasm", "js/platelet.wasm.d.ts", "licenses/blood"],
+  "scripts": {
+    "build:wasm": "sh scripts/build.sh",
+    "build": "npm run build:wasm && tsc -p js/tsconfig.build.json",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm test",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build:wasm && bun test js/tests && blood test",
+    "check:package": "node scripts/check-package.mjs",
+    "bench": "node js/bench/bench.mjs",
+    "compare": "node js/bench/compare.mjs"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.4",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "takumi-js": "2.22.1",
+    "typescript": "^6.0.3"
+  }
+}

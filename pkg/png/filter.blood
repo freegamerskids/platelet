@@ -1,0 +1,200 @@
+/// Turns canvas rows into PNG samples and picks a filter for each.
+namespace png
+
+/// Zero bytes before and after every sample row, so vectors can reach outside it.
+priv const ROW_PAD: u64 = 32
+
+@derive(Copy, Eq)
+pub enum Filter { None, Sub, Up, Average, Paeth }
+
+pub fn Filter.byte(f: Filter) -> u8 {
+    match f { .None => 0, .Sub => 1, .Up => 2, .Average => 3, .Paeth => 4 }
+}
+
+/// Copies a premultiplied RGBA row as RGB; `out` has [[ROW_PAD]] bytes past the row.
+@overflow(wrap)
+priv fn pack_rgb(src: [u8], mut out: [u8], at: u64) {
+    let i: u64 = 0
+    let to = at
+    let order = std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16])
+    while i + 16 <= src.len() {
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, i), order), mut out, to)
+        i += 16
+        to += 12
+    }
+    while i + 4 <= src.len() {
+        std.bytes.store_u32_le_slice(mut out, to, std.bytes.load_u32_le(src, i) & 0xffffff)
+        i += 4
+        to += 3
+    }
+}
+
+/// Undoes the premultiplication of four pixels at a time where alpha is neither 0 nor 255.
+@overflow(wrap)
+priv fn unpremultiply(src: [u8], mut out: [u8], at: u64) {
+    let alphas = std.simd.u32x4.splat(0xff00_0000)
+    let i: u64 = 0
+    while i + 16 <= src.len() {
+        let px = std.simd.u32x4.load(src, i)
+        let alpha = px & alphas
+        if std.simd.boolx4.bitmask(alpha == alphas) == 15 {
+            std.simd.u32x4.store(px, mut out, at + i)
+        } else if std.simd.boolx4.bitmask(alpha == std.simd.u32x4.splat(0)) == 15 {
+            std.simd.u32x4.store(std.simd.u32x4.splat(0), mut out, at + i)
+        } else {
+            for k in 0..4u64 { straighten(src, i + k * 4, mut out, at + i + k * 4) }
+        }
+        i += 16
+    }
+    while i + 4 <= src.len() {
+        straighten(src, i, mut out, at + i)
+        i += 4
+    }
+}
+
+/// One pixel: `(c * 255 + a / 2) / a`, exact because an `f32` holds every numerator and the
+/// quotients lie at least 1/255 apart from the next integer.
+@overflow(wrap) @inline(always)
+priv fn straighten(src: [u8], i: u64, mut out: [u8], to: u64) {
+    let px = std.bytes.load_u32_le(src, i)
+    std.bytes.store_u32_le_slice(mut out, to, straight(px))
+}
+
+@overflow(wrap) @inline(always)
+priv fn straight(px: u32) -> u32 {
+    let a = px >> 24
+    if a == 255 { return px }
+    if a == 0 { return 0 }
+    // Converted one by one: LLVM 23 has no instruction for a vector it knows isn't negative.
+    let c = std.simd.f32x4.from_array([(px & 255).to_f32(), (px >> 8 & 255).to_f32(), (px >> 16 & 255).to_f32(), 0.0])
+    let top = c * std.simd.f32x4.splat(255.0) + std.simd.f32x4.splat((a >> 1).to_f32())
+    let q = std.simd.f32x4.to_i32(top / std.simd.f32x4.splat(a.to_f32()))
+    let v = std.simd.i32x4.to_array(std.simd.i32x4.min(q, std.simd.i32x4.splat(255)))
+    v[0].to_u32() | (v[1].to_u32() << 8) | (v[2].to_u32() << 16) | (a << 24)
+}
+
+/// Bit per pixel of the four at `at`: whether it differs from the one to its left and the one
+/// above, `up` bytes back. The first row has none above; there `up` is 4.
+@overflow(wrap) @inline(always)
+priv fn fresh4(image: [u8], at: u64, up: u64) -> u32 {
+    let px = std.simd.u32x4.load(image, at)
+    let same = (px == std.simd.u32x4.load(image, at - 4)) | (px == std.simd.u32x4.load(image, at - up))
+    std.simd.boolx4.bitmask(same) ^ 15
+}
+
+/// Colors seen lately, by hash. Text and shapes repeat colors, photos don't.
+pub struct Colors { seen: Vec<u32> }
+
+pub fn Colors.new() -> Colors { Colors { seen: Vec.filled(1024, 0u32) } }
+
+/// Whether matches would do better on the pixels at `start..end` than a filter: when few are new.
+/// Looks at four pixels in every `step` bytes.
+@overflow(wrap)
+pub fn Colors.repeat(mut c: Colors, image: [u8], start: u64, end: u64, up: u64, step: u64) -> bool {
+    let budget = (end - start) * 2 / (5 * step)
+    let seen = c.seen.view_of_mut()
+    let fresh: u64 = 0
+    let at = start + 4
+    while at + 16 <= end {
+        let mask = fresh4(image, at, up)
+        while mask != 0 {
+            let px = std.bytes.load_u32_le(image, at + mask.trailing_zeros().to_u64() * 4)
+            mask &= mask - 1
+            let slot = (px * 0x9e37_79b1) >> 22
+            if seen[slot] != px {
+                seen[slot] = px
+                fresh += 1
+            }
+        }
+        if fresh > budget { return false }
+        at += step
+    }
+    true
+}
+
+@overflow(wrap) @inline(always)
+priv fn distance(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
+}
+
+@overflow(wrap) @inline(always)
+priv fn average16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    // Rounds down, from the bits both have and half of those that differ.
+    (a & b) + (((a ^ b) >> std.simd.u8x16.splat(1)))
+}
+
+/// Paeth's predictor in bytes. With `a` and `b` on the same side of `c` the third distance is the
+/// sum of the other two and never the smallest; otherwise it is their difference.
+@overflow(wrap) @inline(always)
+priv fn paeth16(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let zero = std.simd.u8x16.splat(0)
+    let a_over = std.simd.u8x16.sat_sub(a, c)
+    let a_under = std.simd.u8x16.sat_sub(c, a)
+    let b_over = std.simd.u8x16.sat_sub(b, c)
+    let b_under = std.simd.u8x16.sat_sub(c, b)
+    let pa = b_over | b_under
+    let pb = a_over | a_under
+    let same_side = std.simd.u8x16.min(a_over, b_over) | std.simd.u8x16.min(a_under, b_under)
+    let pc = std.simd.u8x16.select(same_side == zero, distance(pa, pb), std.simd.u8x16.splat(255))
+    let ab = std.simd.u8x16.select(pa <= pb, a, b)
+    std.simd.u8x16.select(pc < std.simd.u8x16.min(pa, pb), c, ab)
+}
+
+/// The filter with the smallest sum of absolute residuals, over half of the row. `row` and `above`
+/// hold `n` samples from [[ROW_PAD]] on.
+@overflow(wrap)
+priv fn choose_filter(row: [u8], above: [u8], n: u64, bpp: u64) -> Filter {
+    let zero = std.simd.u8x16.splat(0)
+    let ones = std.simd.u8x16.splat(1)
+    let sub = std.simd.u32x4.splat(0)
+    let up = sub
+    let average = sub
+    let paeth = sub
+    let i = ROW_PAD
+    let end = ROW_PAD + n
+    while i < end {
+        let x = std.simd.u8x16.load(row, i)
+        let a = std.simd.u8x16.load(row, i - bpp)
+        let b = std.simd.u8x16.load(above, i)
+        let c = std.simd.u8x16.load(above, i - bpp)
+        let d = x - a
+        sub = std.simd.u8x16.udot(sub, std.simd.u8x16.min(d, zero - d), ones)
+        d = x - b
+        up = std.simd.u8x16.udot(up, std.simd.u8x16.min(d, zero - d), ones)
+        d = x - average16(a, b)
+        average = std.simd.u8x16.udot(average, std.simd.u8x16.min(d, zero - d), ones)
+        d = x - paeth16(a, b, c)
+        paeth = std.simd.u8x16.udot(paeth, std.simd.u8x16.min(d, zero - d), ones)
+        i += 32
+    }
+    let best = Filter.Sub
+    let least = std.simd.u32x4.reduce_add(sub)
+    for (filter, sum) in [(Filter.Up, up), (Filter.Average, average), (Filter.Paeth, paeth)] {
+        let total = std.simd.u32x4.reduce_add(sum)
+        if total < least {
+            least = total
+            best = filter
+        }
+    }
+    best
+}
+
+/// Writes `n` filtered samples at `to`, and up to 15 bytes past them.
+@overflow(wrap)
+priv fn apply_filter(filter: Filter, row: [u8], above: [u8], n: u64, bpp: u64, mut out: [u8], to: u64) {
+    let i: u64 = 0
+    while i < n {
+        let x = std.simd.u8x16.load(row, ROW_PAD + i)
+        let a = std.simd.u8x16.load(row, ROW_PAD + i - bpp)
+        let b = std.simd.u8x16.load(above, ROW_PAD + i)
+        let guess = match filter {
+            .None => std.simd.u8x16.splat(0),
+            .Sub => a,
+            .Up => b,
+            .Average => average16(a, b),
+            .Paeth => paeth16(a, b, std.simd.u8x16.load(above, ROW_PAD + i - bpp)),
+        }
+        std.simd.u8x16.store(x - guess, mut out, to + i)
+        i += 16
+    }
+}

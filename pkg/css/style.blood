@@ -1,0 +1,118 @@
+/// Computed styles: every length in pixels or a share of the containing block.
+namespace css
+
+/// `px + pct * container`; `auto` and `none` set `auto`. Covers `calc()` sums.
+@derive(Copy, Eq, Show)
+pub struct Len { pub auto: bool, pub px: f32, pub pct: f32 }
+
+pub const AUTO: Len = Len { auto: true, px: 0.0, pct: 0.0 }
+pub const ZERO: Len = Len { auto: false, px: 0.0, pct: 0.0 }
+
+/// The length in a container of `size`; `other` for `auto`.
+@inline
+pub fn Len.of(l: Len, size: f32, other: f32) -> f32 { if l.auto { other } else { l.px + l.pct * size } }
+
+/// Top, right, bottom, left.
+@derive(Copy, Eq, Show)
+pub struct Edges<T> { pub top: T, pub right: T, pub bottom: T, pub left: T }
+
+/// `.LineClamp` is `-webkit-box` with a vertical orient: a block that only text goes into.
+@derive(Copy, Eq, Show)
+pub enum Display { None, Block, Flex, Grid, Inline, InlineBlock, LineClamp }
+@derive(Copy, Eq, Show)
+pub enum Position { Static, Relative, Absolute }
+@derive(Copy, Eq, Show)
+pub enum Direction { Row, RowReverse, Column, ColumnReverse }
+@derive(Copy, Eq, Show)
+pub enum Wrap { NoWrap, Wrap, WrapReverse }
+/// `align-*` and `justify-*`; `.Auto` is `align-self: auto`, `.Normal` the initial value.
+@derive(Copy, Eq, Show)
+pub enum Align { Auto, Normal, Stretch, Start, End, Center, Baseline, SpaceBetween, SpaceAround, SpaceEvenly }
+@derive(Copy, Eq, Show)
+pub enum Fit { Fill, Contain, Cover, None, ScaleDown }
+
+/// A grid track. `.MinMax` holds `minmax(px, fr)`.
+@derive(Copy, Eq, Show)
+pub enum Track { Auto, Fixed(Len), Fr(f32), MinMax(Len, f32), MinContent, MaxContent }
+/// `grid-column` or `grid-row`: 1-based line (negative from the end), 0 for auto; and span.
+@derive(Copy, Eq, Show)
+pub struct Placement { pub start: i32, pub span: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub color: base.Color,
+    /// 0 to 1.
+    pub at: f32 }
+/// Angle in degrees clockwise from up, as in CSS.
+@derive(Eq, Show)
+pub enum Gradient { Linear { angle: f32, stops: Vec<Stop> }, Radial { 
+    /// Share of the box.
+    x: f32, y: f32, circle: bool, stops: Vec<Stop> } }
+@derive(Copy, Eq, Show)
+pub struct Shadow { pub x: f32, pub y: f32, pub blur: f32, pub spread: f32, pub color: base.Color, pub inset: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Decoration { None, Underline, LineThrough }
+
+/// Inherited: `text`, `color`, `align`, `white_space`, `word_break`.
+pub struct Style {
+    pub display: Display
+    pub position: Position
+    pub inset: Edges<Len>
+    pub width: Len
+    pub height: Len
+    pub min_width: Len
+    pub min_height: Len
+    /// `auto` is `none`.
+    pub max_width: Len
+    pub max_height: Len
+    /// Width over height; 0 for none.
+    pub aspect_ratio: f32
+    pub border_box: bool
+    pub margin: Edges<Len>
+    pub padding: Edges<Len>
+    pub border: Edges<f32>
+    pub border_color: Edges<base.Color>
+    /// Top left, top right, bottom right, bottom left (in the order of [[Edges]]).
+    pub radius: Edges<Len>
+    /// `overflow` other than `visible`.
+    pub clip: bool
+
+    pub direction: Direction
+    pub wrap: Wrap
+    pub grow: f32
+    pub shrink: f32
+    pub basis: Len
+    /// `flex-basis: content`, or `auto` with an `auto` size, both have `basis.auto`.
+    pub align_items: Align
+    pub align_self: Align
+    pub align_content: Align
+    pub justify_content: Align
+    pub justify_items: Align
+    pub justify_self: Align
+    pub order: i32
+    pub row_gap: Len
+    pub column_gap: Len
+    pub columns: Vec<Track>
+    pub rows: Vec<Track>
+    pub auto_columns: Track
+    pub auto_rows: Track
+    pub column: Placement
+    pub row: Placement
+
+    pub text: base.TextStyle
+    pub color: base.Color
+    pub align: base.TextAlign
+    pub white_space: base.WhiteSpace
+    pub word_break: base.WordBreak
+    pub ellipsis: bool
+    /// 0 for none.
+    pub line_clamp: u32
+    pub decoration: Decoration
+
+    pub background: base.Color
+    /// First on top.
+    pub gradients: Vec<Gradient>
+    pub shadows: Vec<Shadow>
+    pub opacity: f32
+    pub fit: Fit
+}

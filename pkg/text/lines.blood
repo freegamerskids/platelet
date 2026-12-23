@@ -1,0 +1,313 @@
+/// Breaking a shaped paragraph into lines, by adding up widths.
+namespace text
+
+/// Text between two chances to break. A tab is a piece of its own.
+@derive(Copy)
+priv struct Piece {
+    start: u32
+    /// Where the spaces that hang over the end of a line begin.
+    text: u32
+    end: u32
+    /// Ends with a newline.
+    forced: bool
+    tab: bool
+    /// The tail to show if the line ends here, for a soft hyphen.
+    hyphen: u32
+}
+
+/// Progress through the lines of a paragraph.
+@derive(Copy)
+priv struct Walk {
+    piece: u64
+    /// The next character, inside `piece` if a word was split.
+    at: u32
+    item: u64
+    /// Lines so far.
+    count: u32
+}
+
+@derive(Copy)
+priv struct Line {
+    start: u32
+    /// Of the visible text.
+    end: u32
+    width: f64
+    /// What it ends with, in the style of item `tail_item`.
+    tail: u32
+    tail_item: u64
+    /// Where the next line starts.
+    piece: u64
+    next: u32
+    /// The first item on the line.
+    item: u64
+    above: f32
+    below: f32
+}
+
+/// The distance along a line: characters add up from `from`, which is at `x`.
+@derive(Copy)
+priv struct Pen { from: u32, x: f64 }
+
+pub fn Pen.at(pen: Pen, p: Paragraph, char: u32) -> f64 { pen.x + p.pos[char] - p.pos[pen.from] }
+
+/// Moves over the tab at `char`, to the next multiple of eight spaces.
+pub fn Pen.tab(mut pen: Pen, p: Paragraph, char: u32) {
+    let item = p.items[p.item_at(char)]
+    let space = item.space.to_f64()
+    let here = pen.at(p, char)
+    let stop = space * 8.0
+    let step: f64 = 0.0
+    if stop > 0.0 {
+        step = stop - (here - (here / stop).floor() * stop)
+        // Never so narrow that the words around it seem to touch.
+        if step < space / 2.0 { step += stop }
+    }
+    pen.x = here + step + item.spacing.to_f64()
+    pen.from = char + 1
+}
+
+pub fn Paragraph.item_at(p: Paragraph, char: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = p.items.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if p.items[mid].start <= char { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Walk.new() -> Walk { Walk { piece: 0, at: 0, item: 0, count: 0 } }
+
+/// Finds the pieces of the text.
+pub fn Paragraph.cut(mut p: Paragraph, chars: [u32], all: bool) {
+    let n = chars.len()
+    if n == 0 { return }
+    let start: u64 = 0
+    // The first characters of the last two clusters.
+    let before: u32 = 0
+    let last = chars[0]
+    for i in 1..n {
+        if p.flags[i] & START == 0 { continue }
+        let c = chars[i]
+        if last == '\n' || last == '\t' || c == '\t' || (p.wraps && breaks_between(before, last, c, all)) {
+            p.add_piece(chars, start, i)
+            start = i
+        }
+        before = last
+        last = c
+    }
+    p.add_piece(chars, start, n)
+}
+
+pub fn Paragraph.add_piece(mut p: Paragraph, chars: [u32], start: u64, end: u64) {
+    let forced = chars[end - 1] == '\n'
+    let text = if forced { end - 1 } else { end }
+    if p.hangs {
+        while text > start && (chars[text - 1] == ' ' || chars[text - 1] == '\t') { text -= 1 }
+    }
+    p.pieces.push(Piece { start: start.to_u32(), text: text.to_u32(), end: end.to_u32(), forced, tab: chars[start] == '\t', hyphen: NONE })
+}
+
+pub fn Paragraph.set_widths(mut p: Paragraph) {
+    let widest: f64 = 0.0
+    let walk = Walk.new()
+    while walk.piece < p.pieces.len() {
+        let line = p.break_line(walk, std.f64.INFINITY)
+        widest = std.f64.max(widest, line.width)
+        walk.piece = line.piece
+        walk.at = line.next
+    }
+    let least: f64 = 0.0
+    if !p.wraps {
+        least = widest
+    } else if p.anywhere {
+        let flags = p.flags.view_of()
+        for q in p.pieces {
+            let i = q.start.to_u64()
+            while i < q.text {
+                let end = std.num.min<u64>(next_start(flags, i), q.text.to_u64())
+                least = std.f64.max(least, p.pos[end] - p.pos[i])
+                i = end
+            }
+        }
+    } else {
+        for q in p.pieces {
+            let hyphen = if q.hyphen == NONE { 0.0 } else { p.tails[q.hyphen].width.to_f64() }
+            least = std.f64.max(least, p.pos[q.text] - p.pos[q.start] + hyphen)
+        }
+    }
+    p.max_width = widest.to_f32()
+    p.min_width = std.f64.min(least, widest).to_f32()
+}
+
+/// The next line of text no wider than `limit`, if that is possible.
+pub fn Paragraph.break_line(p: Paragraph, walk: Walk, limit: f64) -> Line {
+    let first = walk.piece
+    let pen = Pen { from: walk.at, x: 0.0 }
+    let line = Line {
+        start: walk.at, end: walk.at, width: 0.0, tail: NONE, tail_item: 0,
+        piece: first, next: walk.at, item: walk.item, above: 0.0, below: 0.0,
+    }
+    // The last place the line can end.
+    let best = line
+    let k = first
+    while k < p.pieces.len() {
+        let q = p.pieces[k]
+        let shown = q.text > std.num.max<u32>(q.start, walk.at)
+        if q.tab { pen.tab(p, q.start) }
+        if shown {
+            let x = pen.at(p, std.num.max<u32>(q.text, pen.from))
+            if p.wraps && x > limit {
+                if k > first { return best }
+                if p.anywhere {
+                    let cut = p.split(pen, walk.at, q.text, limit)
+                    if cut < q.text {
+                        line.end = cut
+                        line.next = cut
+                        line.width = pen.at(p, cut)
+                        return line
+                    }
+                }
+            }
+            line.end = q.text
+            line.width = x
+        }
+        k += 1
+        line.piece = k
+        line.next = q.end
+        if q.forced { return line }
+        if k == p.pieces.len() { break }
+        let hyphen = if q.hyphen == NONE { 0.0 } else { p.tails[q.hyphen].width.to_f64() }
+        let fits = line.width + hyphen <= limit
+        if k == first + 1 || !shown || fits {
+            best = line
+            // Where words may be split anywhere, a hyphen that doesn't fit is left out.
+            if q.hyphen != NONE && (fits || !p.anywhere) {
+                best.tail = q.hyphen
+                best.tail_item = p.item_at(q.end - 1)
+                best.width += hyphen
+            }
+        }
+    }
+    line
+}
+
+/// The end of the last cluster of `start..end` that fits, but at least of the first.
+pub fn Paragraph.split(p: Paragraph, pen: Pen, start: u32, end: u32, limit: f64) -> u32 {
+    let cut = start
+    for i in start + 1..end {
+        if p.flags[i] & START == 0 { continue }
+        if cut > start && pen.at(p, i) > limit { return cut }
+        cut = i
+    }
+    if cut > start { cut } else { end }
+}
+
+/// The next line as it is shown, or `.None` after the last.
+pub fn Paragraph.step(p: Paragraph, mut walk: Walk, limit: f64) -> Option<Line> {
+    if walk.piece >= p.pieces.len() || (p.clamp > 0 && walk.count >= p.clamp) { return .None }
+    let line = p.break_line(walk, limit)
+    let more = p.clamp > 0 && walk.count + 1 == p.clamp && line.piece < p.pieces.len()
+    if more || (p.ellipsis && line.width > limit) { p.truncate(mut line, limit) }
+
+    let extent = p.strut
+    let i = walk.item
+    loop {
+        extent = union(extent, p.items[i].extent)
+        if p.items[i].end >= line.next { break }
+        i += 1
+    }
+    // An item can go on in the next line.
+    if p.items[i].end == line.next && i + 1 < p.items.len() { i += 1 }
+    line.above = extent.above
+    line.below = extent.below
+    walk.piece = line.piece
+    walk.at = line.next
+    walk.item = i
+    walk.count += 1
+    .Some(line)
+}
+
+/// Shortens a line until an ellipsis fits after it, but not to nothing.
+pub fn Paragraph.truncate(p: Paragraph, mut line: Line, limit: f64) {
+    let pen = Pen { from: line.start, x: 0.0 }
+    let item = line.item
+    let cut = line.start
+    let width: f64 = 0.0
+    let cut_item = item
+    let i = line.start
+    while i < line.end {
+        if p.flags[i] & TAB != 0 { pen.tab(p, i) }
+        i += 1
+        if i < line.end && p.flags[i] & START == 0 { continue }
+        let x = pen.at(p, i)
+        if cut > line.start && x > limit { break }
+        while p.items[item].end < i { item += 1 }
+        if cut == line.start || x + p.ellipsis_width(item) <= limit {
+            cut = i
+            width = x
+            cut_item = item
+        }
+    }
+    line.end = cut
+    line.width = width + p.ellipsis_width(cut_item)
+    line.tail = p.items[cut_item].ellipsis
+    line.tail_item = cut_item
+}
+
+pub fn Paragraph.ellipsis_width(p: Paragraph, item: u64) -> f64 {
+    let tail = p.items[item].ellipsis
+    if tail == NONE { 0.0 } else { p.tails[tail].width.to_f64() }
+}
+
+/// Appends the runs of `line`. `glyph` and `tab` are where the line before stopped.
+pub fn Paragraph.place(p: Paragraph, line: Line, left: f32, baseline: f32, mut glyph: u64, mut tab: u64, mut runs: Vec<Run>) {
+    let pen = Pen { from: line.start, x: 0.0 }
+    while glyph < p.glyphs.len() && p.glyphs[glyph].char < line.start { glyph += 1 }
+    while tab < p.tabs.len() && p.tabs[tab] < line.start { tab += 1 }
+    let i = line.item
+    let at = line.start
+    // The item of the last run on this line.
+    let drawn: u64 = p.items.len()
+    while at < line.end {
+        let item = p.items[i]
+        let end = std.num.min<u32>(item.end, line.end)
+        if item.face != NONE {
+            let x = pen.at(p, at)
+            let run = Run { face: item.face, node: item.node, size: item.size, weight: item.weight, x: left + x.to_f32(), baseline, width: 0.0, glyphs: [] }
+            while glyph < p.glyphs.len() && p.glyphs[glyph].char < end {
+                let g = p.glyphs[glyph]
+                while tab < p.tabs.len() && p.tabs[tab] < g.char {
+                    pen.tab(p, p.tabs[tab])
+                    tab += 1
+                }
+                run.glyphs.push(Placed { glyph: g.glyph, x: (pen.at(p, g.char) - x).to_f32() + g.x, y: g.y })
+                glyph += 1
+            }
+            while tab < p.tabs.len() && p.tabs[tab] < end {
+                pen.tab(p, p.tabs[tab])
+                tab += 1
+            }
+            run.width = std.f64.max(pen.at(p, end) - x, 0.0).to_f32()
+            if run.glyphs.len() > 0 || run.width > 0.0 {
+                runs.push(move run)
+                drawn = i
+            }
+        }
+        at = end
+        i += 1
+    }
+    if line.tail == NONE { return }
+    let tail = p.tails[line.tail]
+    let item = p.items[line.tail_item]
+    let x = left + (line.width - tail.width.to_f64()).to_f32()
+    let last = runs.len()
+    if drawn != line.tail_item || tail.face != item.face {
+        runs.push(Run { face: tail.face, node: item.node, size: item.size, weight: item.weight, x, baseline, width: 0.0, glyphs: [] })
+    } else {
+        last -= 1
+    }
+    let from = x - runs[last].x
+    for g in tail.glyphs { runs[last].glyphs.push(Placed { glyph: g.glyph, x: from + g.x, y: g.y }) }
+    runs[last].width = from + tail.width
+}

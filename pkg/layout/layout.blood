@@ -1,0 +1,182 @@
+/// Sizes and places boxes, following the CSS box model.
+namespace layout
+
+/// A node's border box, relative to the canvas.
+@derive(Copy, Eq, Show)
+pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The text of an element: its inline content, laid out as one paragraph.
+pub struct TextBox { 
+    /// The block it is in.
+    pub node: u32, pub x: f32, pub y: f32, pub lines: text.Lines }
+
+pub struct Layout {
+    /// One per node. Text nodes, `display: none` and inline elements have an empty box.
+    pub boxes: Vec<Box>
+    pub texts: Vec<TextBox>
+}
+
+/// Lays out `tree` in `viewport`. `images` has the natural size of each node's image (zero for
+/// other nodes, and for images that didn't load).
+pub fn layout(tree: css.Tree, styles: css.Styles, images: [base.Size], fonts: text.Fonts, viewport: base.Size) -> Layout {
+    let count = tree.nodes.len()
+    let out = Layout { boxes: Vec.with_capacity(count), texts: [] }
+    for _ in 0..count { out.boxes.push(NOTHING) }
+    if count == 0 || styles.of.len() < count { return out }
+    let e = Engine {
+        frames: Vec.with_capacity(count), memos: Vec.with_capacity(count * MEMOS), tracks: [], paragraphs: []
+        items: [], lines: [], sizes: [], cells: [], work: 2_000_000 + count * 200
+    }
+    let from = link(tree)
+    let view = Area { x: 0.0, y: 0.0, w: at_least_0(viewport.w), h: at_least_0(viewport.h) }
+    let style = styles.of.view_of()[0]
+    if style.display is .None { return out }
+    // The root element is a block whatever its display; a text on its own gets one around it.
+    let root = if tree.nodes[0].kind is .Element { add_element(mut e, mut from, tree, styles, images, fonts, 0, 0) } else {
+        let b = push_frame(mut e, 0, .Block, text_props(style.align))
+        let last = NIL
+        let bytes = slice_of(tree, tree.nodes[0].text)
+        add_span(mut from, bytes, style.text, 0)
+        from.solid = true
+        end_text(mut e, mut from, tree, styles, images, fonts, b, mut last, 1)
+        b
+    }
+    if e.frames[root].p.position is .Absolute {
+        place_absolute(mut e, root, NIL, view, view)
+    } else {
+        let p = e.frames[root].p
+        set_padding(mut e, root, view.w)
+        let m = margins_of(p, view.w)
+        let avail = view.w - across(m)
+        let space = fit(mut e, root, base.Size { w: view.w, h: view.h }, avail, !(e.frames[root].kind is .Image), UNKNOWN)
+        run(mut e, root, space, true)
+        e.frames[root].x = m.left + nudge(css.Align.Start, avail - space.w, p.margin.left.auto, p.margin.right.auto) + shift(p.inset.left, p.inset.right, view.w, p)
+        e.frames[root].y = m.top + shift(p.inset.top, p.inset.bottom, view.h, p)
+    }
+    let x = e.frames[root].x
+    let y = e.frames[root].y
+    finish(mut e, mut out, root, x, y, view)
+    if tree.nodes[0].kind is .Text { out.boxes[0] = NOTHING }
+    out
+}
+
+priv const NOTHING: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+/// A rectangle on the canvas that percentages and insets refer to.
+@derive(Copy)
+priv struct Area { x: f32, y: f32, w: f32, h: f32 }
+
+/// The offset of `position: relative` along one axis. `size` is [[UNKNOWN]] if it depends on the content.
+priv fn shift(start: css.Len, end: css.Len, size: f32, p: Props) -> f32 {
+    if !(p.position is .Relative) { return 0.0 }
+    if !start.auto && (size >= 0.0 || start.pct == 0.0) { offset(start, size) }
+    else if !end.auto && (size >= 0.0 || end.pct == 0.0) { -offset(end, size) }
+    else { 0.0 }
+}
+
+/// Writes the box of `b` and of all in it. `left` and `top` are on the canvas; `outer` is the containing
+/// block for absolute positioning.
+priv fn finish(mut e: Engine, mut out: Layout, b: u32, left: f32, top: f32, outer: Area) {
+    let f = e.frames[b]
+    // Not reached before the work ran out.
+    if !f.placed { return }
+    let x = clean(left)
+    let y = clean(top)
+    if f.kind is .Text {
+        out.texts.push(TextBox { node: f.node, x, y, lines: e.paragraphs[f.paragraph].lines(f.space.w) })
+        return
+    }
+    out.boxes[f.node] = Box { x, y, w: f.space.w, h: f.outcome.h }
+    let inner = Area { x: x + f.pad.left, y: y + f.pad.top, w: larger(f.space.w - across(f.pad), 0.0), h: larger(f.outcome.h - down(f.pad), 0.0) }
+    let block = if f.p.position is .Static { outer } else {
+        Area { x: x + f.p.border.left, y: y + f.p.border.top, w: larger(f.space.w - across(f.p.border), 0.0), h: larger(f.outcome.h - down(f.p.border), 0.0) }
+    }
+    let known = if f.space.basis >= 0.0 { inner.h } else { UNKNOWN }
+    let c = f.first
+    while c != NIL {
+        let p = e.frames[c].p
+        if p.position is .Absolute {
+            // Without insets it stays in the content box, or the padding box of a grid that contains it.
+            place_absolute(mut e, c, b, if f.kind is .Grid && !(f.p.position is .Static) { block } else { inner }, block)
+            let cx = e.frames[c].x
+            let cy = e.frames[c].y
+            finish(mut e, mut out, c, cx, cy, block)
+        } else {
+            let cx = x + e.frames[c].x
+            let cy = y + e.frames[c].y
+            if !(f.kind is .Grid) {
+                cx += shift(p.inset.left, p.inset.right, inner.w, p)
+                cy += shift(p.inset.top, p.inset.bottom, known, p)
+            }
+            finish(mut e, mut out, c, cx, cy, block)
+        }
+        c = e.frames[c].next
+    }
+}
+
+/// Sizes and places an absolutely positioned box, on the canvas. `inner` is the content box of its
+/// parent `parent`, for where it goes without insets.
+priv fn place_absolute(mut e: Engine, c: u32, parent: u32, inner: Area, block: Area) {
+    set_padding(mut e, c, block.w)
+    let p = e.frames[c].p
+    let m = margins_of(p, block.w)
+    let left = offset(p.inset.left, block.w)
+    let right = offset(p.inset.right, block.w)
+    let top = offset(p.inset.top, block.h)
+    let bottom = offset(p.inset.bottom, block.h)
+    let no_x = p.inset.left.auto && p.inset.right.auto
+    let wide = !p.inset.left.auto && !p.inset.right.auto
+    let tall = !p.inset.top.auto && !p.inset.bottom.auto
+    let image = e.frames[c].kind is .Image
+    // Where a box without insets would be, relative to `inner`; blocks remember it.
+    let flow = parent == NIL || e.frames[parent].kind is .Block
+    let start = if no_x { inner.x - block.x } else { left }
+    let avail_w = larger(block.w - (if no_x && !flow { 0.0 } else { start }) - right, 0.0) - across(m)
+    let avail_h = larger(block.h - top - bottom, 0.0) - down(m)
+    // Between two insets it fills the space unless it says how to align.
+    let justify = if p.justify_self is .Auto | .Normal { css.Align.Stretch } else { p.justify_self }
+    let align = if p.align_self is .Auto | .Normal { css.Align.Stretch } else { p.align_self }
+    let fill_h = if tall && align is .Stretch && !image && !(p.ratio > 0.0 && (wide || !p.width.auto)) { larger(avail_h, 0.0) } else { UNKNOWN }
+    let space = fit(mut e, c, base.Size { w: block.w, h: block.h }, avail_w, wide && !image && justify is .Stretch, fill_h)
+    let h = run(mut e, c, space, true).h
+    let x = if !p.inset.left.auto {
+        block.x + left + m.left + if wide { rest_between(justify, avail_w - space.w, p.margin.left.auto, p.margin.right.auto) } else { 0.0 }
+    } else if !p.inset.right.auto { block.x + block.w - right - m.right - space.w }
+    else if flow { inner.x + m.left }
+    else { inner.x + m.left + rest(e, c, parent, true, inner.w - space.w - across(m)) }
+    let y = if !p.inset.top.auto {
+        let free = avail_h - h
+        // Unlike sideways, a box that is too tall is centered all the same.
+        let both = p.margin.top.auto && p.margin.bottom.auto
+        block.y + top + m.top + if !tall { 0.0 } else if both { free / 2.0 } else { rest_between(align, free, p.margin.top.auto, p.margin.bottom.auto) }
+    } else if !p.inset.bottom.auto { block.y + block.h - bottom - m.bottom - h }
+    else if parent == NIL { m.top }
+    else if flow { inner.y - e.frames[parent].pad.top + e.frames[c].y + m.top }
+    else { inner.y + m.top + rest(e, c, parent, false, inner.h - h - down(m)) }
+    e.frames[c].x = x
+    e.frames[c].y = y
+}
+
+/// Where a box goes in the `free` space between two insets. One `auto` margin takes it all, also below 0.
+priv fn rest_between(align: css.Align, free: f32, auto_start: bool, auto_end: bool) -> f32 {
+    if auto_start && !auto_end { free } else { nudge(align, free, auto_start, auto_end) }
+}
+
+/// Where a flex or grid container puts an absolute child without insets, given the `free` space: as if
+/// it was the only item.
+priv fn rest(e: Engine, c: u32, parent: u32, sideways: bool, free: f32) -> f32 {
+    let p = e.frames[c].p
+    let q = e.frames[parent].p
+    if e.frames[parent].kind is .Grid {
+        return nudge(if sideways { own_justify(p, q) } else { own_block_align(p, q) }, free, false, false)
+    }
+    if sideways != vertical(q) {
+        let reverse = q.direction is .RowReverse | .ColumnReverse
+        let align = if q.justify_content is .SpaceAround | .SpaceEvenly { css.Align.Center } else { q.justify_content }
+        let (at, _) = spread(align, free, 1, reverse)
+        return if reverse { free - at } else { at }
+    }
+    let align = own_align(p, q)
+    if q.wrap is .WrapReverse { align = match align { .End => css.Align.Start, .Center => css.Align.Center, _ => css.Align.End } }
+    nudge(align, free, false, false)
+}

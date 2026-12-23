@@ -1,0 +1,128 @@
+/// Where the four sides of a border meet, and their colors around it.
+///
+/// Each corner is split along the line from the box's corner to the padding box's. Where two of
+/// those lines meet before the middle of the box, the two sides left share a line parallel to the
+/// box. So in every row there is some of the left side, then of the top or bottom, then of the right.
+namespace raster
+
+priv struct Mitre {
+    /// Left of `left` is the left side, right of `right` the right one.
+    left: Side
+    right: Side
+    left_sums: Vec<f32>
+    right_sums: Vec<f32>
+    y0: f32
+    y1: f32
+    /// The top side is above this, the bottom one below.
+    middle: f32
+    width: f32
+    /// Premultiplied, from 0 to 255: top, right, bottom, left.
+    colors: [simd<f32, 4>; 4]
+    line: Vec<u8>
+}
+
+priv fn channels(c: base.Color) -> simd<f32, 4> {
+    let a = c.a.to_f32()
+    std.simd.f32x4.from_array([c.r.to_f32() * a / 255.0, c.g.to_f32() * a / 255.0, c.b.to_f32() * a / 255.0, a])
+}
+
+priv fn to_px(v: simd<f32, 4>) -> u32 {
+    let c = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.clamp(v, 0.0, 255.0) + std.simd.f32x4.splat(0.5)))
+    c[0].to_u32() | (c[1].to_u32() << 8) | (c[2].to_u32() << 16) | (c[3].to_u32() << 24)
+}
+
+/// `w` is top, right, bottom, left; at least one is positive.
+priv fn new_mitre(e: Extent, w: [f32; 4], colors: [base.Color; 4], x0: i32, x1: i32) -> Mitre {
+    let width = e.x1 - e.x0
+    let height = e.y1 - e.y0
+    let across = w[1] + w[3]
+    let down = w[0] + w[2]
+    let edge0 = e.x0 - x0.to_f32()
+    let edge1 = e.x1 - x0.to_f32()
+    let left = new_side()
+    let right = new_side()
+    let middle = if down > 0.0 { e.y0 + height * (w[0] / down) } else { e.y1 }
+    side_to(mut left, edge0, e.y0)
+    side_to(mut right, edge1, e.y0)
+    if across > 0.0 {
+        if width * down <= height * across {
+            // Left and right meet before top and bottom do.
+            let x = edge0 + width * (w[3] / across)
+            let top = e.y0 + w[0] * (width / across)
+            let bottom = e.y1 - w[2] * (width / across)
+            side_to(mut left, x, top)
+            side_to(mut left, x, bottom)
+            side_to(mut right, x, top)
+            side_to(mut right, x, bottom)
+        } else {
+            side_to(mut left, edge0 + w[3] * (height / down), middle)
+            side_to(mut right, edge1 - w[1] * (height / down), middle)
+        }
+    }
+    side_to(mut left, edge0, e.y1)
+    side_to(mut right, edge1, e.y1)
+    let n = (x1 - x0).to_u64()
+    Mitre {
+        left, right,
+        left_sums: Vec.filled(n + 2, 0.0f32),
+        right_sums: Vec.filled(n + 2, 0.0f32),
+        y0: e.y0,
+        y1: e.y1,
+        middle,
+        width: n.to_f32(),
+        colors: [channels(colors[0]), channels(colors[1]), channels(colors[2]), channels(colors[3])],
+        line: Vec.filled(n * 4, 0u8),
+    }
+}
+
+priv fn run_sums(mut v: [f32], from: u64, to: u64) {
+    let sum: f32 = 0.0
+    for i in from..std.num.max<u64>(from, to) {
+        sum += v[i]
+        v[i] = sum
+    }
+}
+
+/// Writes the colors of pixels `a..b` and `c..d` of the row at `y` to `m.line`.
+priv fn mitre_row(mut m: Mitre, y: i32, a: u64, b: u64, c: u64, d: u64) {
+    let top = y.to_f32()
+    let from = std.f32.max(top, m.y0)
+    let height = std.f32.min(top + 1.0, m.y1) - from
+    if !(height > 0.0) { return }
+    let lefts = m.left_sums.view_of_mut()
+    let rights = m.right_sums.view_of_mut()
+    let (l0, l1) = side_row(mut m.left, top, 1.0, m.width, mut lefts)
+    let (r0, r1) = side_row(mut m.right, top, 1.0, m.width, mut rights)
+    run_sums(mut lefts, l0, l1)
+    run_sums(mut rights, r0, r1)
+    let above = std.f32.min(std.f32.max((m.middle - from) / height, 0.0), 1.0)
+    let between = m.colors[0] * std.simd.f32x4.splat(above) + m.colors[2] * std.simd.f32x4.splat(1.0 - above)
+    let left_px = to_px(m.colors[3])
+    let right_px = to_px(m.colors[1])
+    let between_px = to_px(between)
+    let line = m.line.view_of_mut()
+    for (x0, x1) in [(a, b), (c, d)] {
+        for x in x0..std.num.max<u64>(x0, x1) {
+            let px = if x < l0 && x < r0 {
+                left_px
+            } else if x >= l1 && x >= r1 {
+                right_px
+            } else if x >= l1 && x < r0 {
+                between_px
+            } else {
+                let l = if x < l0 { 1.0f32 } else if x >= l1 { 0.0f32 } else { 1.0 - lefts[x] / height }
+                let r = if x < r0 { 0.0f32 } else if x >= r1 { 1.0f32 } else { rights[x] / height }
+                let rest = std.f32.max(1.0 - l - r, 0.0)
+                to_px(m.colors[3] * std.simd.f32x4.splat(l) + m.colors[1] * std.simd.f32x4.splat(r) + between * std.simd.f32x4.splat(rest))
+            }
+            std.bytes.store_u32_le_slice(mut line, x * 4, px)
+        }
+    }
+    clear_sums(mut lefts, l0, l1)
+    clear_sums(mut rights, r0, r1)
+}
+
+/// Clears what [[side_row]] added for the pixels it returned.
+priv fn clear_sums(mut v: [f32], from: u64, to: u64) {
+    std.slice.fill(mut v[std.num.min<u64>(from, to)..std.num.max<u64>(from, to) + 2], 0.0)
+}

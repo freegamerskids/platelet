@@ -1,0 +1,230 @@
+/// Glyph substitution.
+namespace font
+
+/// Applies a `GSUB` subtable to the current glyph and moves past what it matched.
+priv fn apply_gsub(mut s: Shaper, x: Tables, kind: u32, at: u64, depth: u32) -> bool {
+    if kind == 5 || kind == 6 { return apply_context(mut s, x, kind == 6, at, depth) }
+    let t = x.t
+    let glyph = s.slots[s.next].id
+    let format = u16_at(t, at)
+    if format != 1 && (format != 2 || kind != 1) { return false }
+    let index = coverage_index(t, child(t, at, at + 2), glyph)
+    if index == NOT_FOUND { return false }
+    if kind == 1 && format == 1 {
+        replace_current(mut s, x, (glyph + u16_at(t, at + 4)) & 0xffff)
+        return true
+    }
+    if kind < 1 || kind > 4 || index >= count_at(t, at + 4) { return false }
+    if kind == 1 {
+        replace_current(mut s, x, u16_at(t, at + 6 + index * 2))
+        return true
+    }
+    let set = child(t, at, at + 6 + index * 2)
+    if set == 0 { return false }
+    let count = count_at(t, set)
+    if kind == 2 { return expand_current(mut s, x, set + 2, count) }
+    if kind == 3 {
+        if count == 0 { return false }
+        replace_current(mut s, x, u16_at(t, set + 2))
+        return true
+    }
+    for i in 0..count {
+        if !use_work(mut s, 1) { return false }
+        let ligature = child(t, set, set + 2 + i * 2)
+        if ligature != 0 && ligate(mut s, x, ligature) { return true }
+    }
+    false
+}
+
+/// The glyph after a substitution. `guess` is its class if the font doesn't say.
+@inline
+priv fn substituted(mut s: Shaper, x: Tables, old: Slot, id: u32, guess: u32) -> Slot {
+    mark_seen(mut s, id)
+    let class = if x.classes != 0 { class_props(x, id) } else if guess != 0 { guess } else { old.props & ~KEPT_PROPS }
+    Slot { id, props: (old.props & KEPT_PROPS & ~IS_INVISIBLE) | class, ..old }
+}
+
+priv fn replace_current(mut s: Shaper, x: Tables, id: u32) {
+    let old = s.slots[s.next]
+    s.slots[s.out] = substituted(mut s, x, old, id, 0)
+    s.out += 1
+    s.next += 1
+}
+
+/// Puts the `count` glyphs listed at `at` in place of the current one.
+priv fn expand_current(mut s: Shaper, x: Tables, at: u64, count: u64) -> bool {
+    if count == 1 {
+        replace_current(mut s, x, u16_at(x.t, at))
+        return true
+    }
+    if count == 0 {
+        drop_current(mut s)
+        return true
+    }
+    if s.slots.len() + count > s.max_len || !use_work(mut s, count) { return false }
+    make_room(mut s, count)
+    let old = s.slots[s.next]
+    let guess: u32 = if old.props & IS_LIGATURE != 0 { IS_BASE } else { 0 }
+    for i in 0..count {
+        let slot = substituted(mut s, x, old, u16_at(x.t, at + i * 2), guess)
+        slot.props |= IS_MULTIPLIED
+        // Marks go to the first glyph of the sequence, which needs the rest numbered.
+        if old.lig >> 8 == 0 { slot.lig = std.num.min(i, 127u64).to_u32() }
+        s.slots[s.out] = slot
+        s.out += 1
+    }
+    s.next += 1
+    true
+}
+
+/// Widens the gap to at least `n` glyphs, by more than asked so that many expansions stay cheap.
+priv fn make_room(mut s: Shaper, n: u64) {
+    if s.next - s.out >= n { return }
+    let left = glyphs_left(s)
+    let more = n + left / 4 + 8
+    let blank = Slot { id: 0, cluster: 0, props: 0, lig: 0 }
+    s.slots.reserve(more)
+    for _ in 0..more { s.slots.push(blank) }
+    s.slots.copy_within(s.next + more, s.next, left)
+    s.next += more
+}
+
+priv fn drop_current(mut s: Shaper) {
+    let cluster = s.slots[s.next].cluster
+    let more = glyphs_left(s) > 1
+    let survives = (more && s.slots[s.next + 1].cluster == cluster) || (s.out > 0 && s.slots[s.out - 1].cluster == cluster)
+    if !survives {
+        if s.out > 0 {
+            let before = s.slots[s.out - 1].cluster
+            if cluster < before { recluster_done(mut s, before, cluster) }
+        } else if more {
+            merge_clusters(mut s, s.next + 2)
+        }
+    }
+    s.next += 1
+}
+
+/// Gives the last glyphs before the current one, as far as they are in cluster `from`, cluster `to`.
+priv fn recluster_done(mut s: Shaper, from: u32, to: u32) {
+    let i = s.out
+    while i > 0 && s.slots[i - 1].cluster == from && use_work(mut s, 1) {
+        i -= 1
+        s.slots[i].cluster = to
+    }
+}
+
+/// Makes one cluster of the glyphs from the current one to `end`, and of the clusters they were part of.
+priv fn merge_clusters(mut s: Shaper, end: u64) {
+    let first = s.slots[s.next].cluster
+    let cluster = first
+    for i in s.next..end { cluster = std.num.min(cluster, s.slots[i].cluster) }
+    let last = s.slots[end - 1].cluster
+    let stop = end
+    if last != cluster { while stop < s.slots.len() && s.slots[stop].cluster == last && use_work(mut s, 1) { stop += 1 } }
+    if first != cluster { recluster_done(mut s, first, cluster) }
+    for i in s.next..stop { s.slots[i].cluster = cluster }
+}
+
+/// Joins the current glyph with the ones after it if they are the ligature's components.
+priv fn ligate(mut s: Shaper, x: Tables, at: u64) -> bool {
+    let id = u16_at(x.t, at)
+    let count = count_at(x.t, at + 2)
+    if count == 0 { return false }
+    if count == 1 {
+        replace_current(mut s, x, id)
+        return true
+    }
+    let found = [0u64; 64]
+    if !match_input(mut s, x, Pattern { by: .Glyphs, base: 0, at: at + 4, count: count - 1 }, mut found) { return false }
+    // Marks that ligate among themselves stay marks on their base, and a base with its marks stays a base.
+    let first = s.slots[s.next]
+    let only_marks = true
+    let total: u32 = 0
+    for i in 0..count {
+        let slot = s.slots[found[i]]
+        if i > 0 && slot.props & IS_MARK == 0 { only_marks = false }
+        total += component_count(slot)
+    }
+    let marks = only_marks && first.props & IS_MARK != 0
+    let plain = marks || (only_marks && first.props & IS_BASE != 0)
+    let serial: u32 = 0
+    if !plain {
+        s.serial = (s.serial + 1) & 0xff_ffff
+        serial = s.serial
+    }
+    merge_clusters(mut s, found[count - 1] + 1)
+    let old = s.slots[s.next]
+    let joined = substituted(mut s, x, old, id, if plain { 0 } else { IS_LIGATURE })
+    joined.props &= ~IS_MULTIPLIED
+    if !plain { joined.lig = (serial << 8) | LIG_ITSELF | std.num.min(total, LIG_NUMBER) }
+    s.slots[s.out] = joined
+    s.out += 1
+    s.next += 1
+    let last_serial = old.lig >> 8
+    let last_count = component_count(old)
+    let so_far = last_count
+    for i in 1..count {
+        while s.next < found[i] {
+            if !plain { s.slots[s.next].lig = moved_component(s.slots[s.next], serial, so_far, last_count) }
+            advance_by(mut s, 1)
+        }
+        let part = s.slots[s.next]
+        last_serial = part.lig >> 8
+        last_count = component_count(part)
+        so_far += last_count
+        s.next += 1
+    }
+    if !marks && last_serial != 0 {
+        let i = s.next
+        while i < s.slots.len() && s.slots[i].lig >> 8 == last_serial && lig_component(s.slots[i]) != 0 && use_work(mut s, 1) {
+            s.slots[i].lig = moved_component(s.slots[i], serial, so_far, last_count)
+            i += 1
+        }
+    }
+    true
+}
+
+/// How many characters' worth of glyphs a ligature stands for; 1 for anything else.
+priv fn component_count(slot: Slot) -> u32 {
+    if slot.props & IS_LIGATURE != 0 && slot.lig & LIG_ITSELF != 0 { slot.lig & LIG_NUMBER } else { 1 }
+}
+
+/// `Slot.lig` of a mark whose base became part of a ligature. The base's `count` components are the last of the
+/// `so_far` joined.
+priv fn moved_component(mark: Slot, serial: u32, so_far: u32, count: u32) -> u32 {
+    let own = lig_component(mark)
+    let component = so_far - count + (if own == 0 { count } else { std.num.min(own, count) })
+    (serial << 8) | std.num.min(component, LIG_NUMBER)
+}
+
+/// Reverse chaining substitution, which goes from the end of the text to its start.
+priv fn apply_backwards(mut s: Shaper, x: Tables) {
+    let at = s.slots.len()
+    while at > 0 {
+        at -= 1
+        s.out = at
+        s.next = at
+        let slot = s.slots[at]
+        if is_ignored(x, slot, s.flag) { continue }
+        for i in 0..s.subtables.len() {
+            let sub = s.subtables[i]
+            if sub.kind != 8 || slot.id < sub.first || slot.id > sub.last { continue }
+            if !use_work(mut s, 1) { return }
+            if substitute_backwards(mut s, x, sub.at) { break }
+        }
+    }
+}
+
+priv fn substitute_backwards(mut s: Shaper, x: Tables, at: u64) -> bool {
+    let t = x.t
+    let old = s.slots[s.next]
+    let index = coverage_index(t, child(t, at, at + 2), old.id)
+    if index == NOT_FOUND || u16_at(t, at) != 1 { return false }
+    let before = Pattern { by: .Coverages, base: at, at: at + 6, count: count_at(t, at + 4) }
+    let from = before.at + before.count * 2
+    let after = Pattern { by: .Coverages, base: at, at: from + 2, count: count_at(t, from) }
+    let ids = after.at + after.count * 2
+    if index >= count_at(t, ids) || !match_behind(mut s, x, before) || !match_ahead(mut s, x, s.next + 1, after) { return false }
+    s.slots[s.next] = substituted(mut s, x, old, u16_at(t, ids + 2 + index * 2), 0)
+    true
+}

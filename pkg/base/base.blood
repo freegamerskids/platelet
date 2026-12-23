@@ -1,0 +1,68 @@
+/// Types shared by every package. Lengths are CSS pixels unless a name says otherwise.
+namespace base
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: f32, pub h: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// Straight (not premultiplied) sRGB.
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Move, Line, Quad, Cubic, Close }
+
+/// An outline. Each verb takes points from `points`: Move and Line one, Quad two, Cubic three
+/// (control points first), Close none. Points are x, y pairs. y grows downwards on the canvas and
+/// upwards in font units.
+pub struct Path { pub verbs: Vec<Verb>, pub points: Vec<f32> }
+
+pub fn Path.new() -> Path { Path { verbs: [], points: [] } }
+
+pub fn Path.clear(mut p: Path) {
+    p.verbs.clear()
+    p.points.clear()
+}
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.verbs.push(.Move); p.points.push(x); p.points.push(y) }
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.verbs.push(.Line); p.points.push(x); p.points.push(y) }
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+    p.verbs.push(.Quad)
+    p.points.push(cx); p.points.push(cy); p.points.push(x); p.points.push(y)
+}
+pub fn Path.close(mut p: Path) { p.verbs.push(.Close) }
+
+@derive(Copy, Eq, Show)
+pub enum TextTransform { None, Uppercase, Lowercase, Capitalize }
+
+/// `.Pre` keeps spaces and newlines and doesn't wrap, `.PreWrap` keeps them and wraps, `.PreLine`
+/// keeps only newlines.
+@derive(Copy, Eq, Show)
+pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine }
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign { Start, End, Left, Right, Center }
+
+/// `.Anywhere` may break inside a word that doesn't fit; `.All` breaks between any two characters.
+@derive(Copy, Eq, Show)
+pub enum WordBreak { Normal, Anywhere, All }
+
+/// What a run of text needs to be shaped and measured. Everything is inherited in CSS.
+@derive(Copy, Eq, Show)
+pub struct TextStyle {
+    /// An index into the sheet's list of `font-family` values.
+    pub families: u32
+    pub size: f32
+    /// 1 to 1000.
+    pub weight: f32
+    pub italic: bool
+    pub letter_spacing: f32
+    /// In pixels; negative for `normal`, which takes the font's own.
+    pub line_height: f32
+    pub transform: TextTransform
+}

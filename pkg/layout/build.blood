@@ -1,0 +1,222 @@
+/// Turns the element tree into the box tree: text gathered into paragraphs, `display: none` gone.
+namespace layout
+
+/// Deeper elements get no box: every level takes stack, which WebAssembly has little of.
+priv const MOST_DEPTH: u32 = 160
+/// U+2028, a line break in every `white-space` mode.
+priv const BREAK: [u8; 3] = b"\xe2\x80\xa8"
+
+/// What building needs to read.
+priv struct Source { first: Vec<u32>, next: Vec<u32>,
+    /// The text gathered for the next paragraph.
+    bytes: Vec<u8>, spans: Vec<text.Span>
+    /// Whether it has more than white space.
+    solid: bool
+    /// Out-of-flow elements met inside the text, which come after it.
+    later: Vec<u32> }
+
+priv fn clean_len(l: css.Len) -> css.Len { css.Len { auto: l.auto, px: clean(l.px), pct: clean(l.pct) } }
+priv fn clean_edges(e: css.Edges<css.Len>) -> css.Edges<css.Len> {
+    css.Edges<css.Len> { top: clean_len(e.top), right: clean_len(e.right), bottom: clean_len(e.bottom), left: clean_len(e.left) }
+}
+priv fn at_least_0(x: f32) -> f32 { larger(clean(x), 0.0) }
+
+priv const NOWHERE: css.Edges<f32> = css.Edges<f32> { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+priv const NO_LENGTHS: css.Edges<css.Len> = css.Edges<css.Len> { top: css.ZERO, right: css.ZERO, bottom: css.ZERO, left: css.ZERO }
+
+/// Of a box that only holds text.
+priv fn text_props(align: base.TextAlign) -> Props {
+    Props {
+        position: .Static, inset: NO_LENGTHS, width: css.AUTO, height: css.AUTO, min_width: css.AUTO, min_height: css.AUTO
+        max_width: css.AUTO, max_height: css.AUTO, ratio: 0.0, ratio_border: false, natural: base.Size { w: 0.0, h: 0.0 }
+        border_box: false, margin: NO_LENGTHS, padding: NO_LENGTHS, border: NOWHERE, clip: false, direction: .Row, wrap: .NoWrap
+        grow: 0.0, shrink: 1.0, basis: css.AUTO, align_items: .Normal, align_self: .Auto, align_content: .Normal
+        justify_content: .Normal, justify_items: .Normal, justify_self: .Auto, order: 0, row_gap: css.ZERO, column_gap: css.ZERO, align
+    }
+}
+
+priv fn props_of(s: css.Style, natural: base.Size) -> Props {
+    let own = at_least_0(s.aspect_ratio)
+    let ratio = if own > 0.0 { own } else if natural.w > 0.0 && natural.h > 0.0 { clean(natural.w / natural.h) } else { 0.0 }
+    Props {
+        position: s.position, inset: clean_edges(s.inset), width: clean_len(s.width), height: clean_len(s.height)
+        min_width: clean_len(s.min_width), min_height: clean_len(s.min_height)
+        max_width: clean_len(s.max_width), max_height: clean_len(s.max_height)
+        ratio, ratio_border: s.border_box && own > 0.0, natural, border_box: s.border_box
+        margin: clean_edges(s.margin), padding: clean_edges(s.padding)
+        border: css.Edges<f32> { top: at_least_0(s.border.top), right: at_least_0(s.border.right), bottom: at_least_0(s.border.bottom), left: at_least_0(s.border.left) }
+        clip: s.clip, direction: s.direction, wrap: s.wrap, grow: at_least_0(s.grow), shrink: at_least_0(s.shrink), basis: clean_len(s.basis)
+        align_items: s.align_items, align_self: s.align_self, align_content: s.align_content
+        justify_content: s.justify_content, justify_items: s.justify_items, justify_self: s.justify_self
+        order: s.order, row_gap: clean_len(s.row_gap), column_gap: clean_len(s.column_gap), align: s.align
+    }
+}
+
+priv fn push_frame(mut e: Engine, node: u32, kind: Kind, p: Props) -> u32 {
+    let b = e.frames.len().to_u32()
+    e.frames.push(Frame {
+        node, kind, inline: false, isolated: true, first: NIL, next: NIL, children: 0, paragraph: 0, p
+        pad: padding_of(p, 0.0), widths: Range { min: 0.0, max: 0.0 }, has_widths: false, inner_height: UNKNOWN, x: 0.0, y: 0.0
+        placed: false, space: EMPTY, outcome: plain(0.0), next_memo: 0
+        track_at: 0, explicit_columns: 0, explicit_rows: 0, lead_columns: 0, lead_rows: 0, columns: 0, rows: 0
+        auto_column: .Auto, auto_row: .Auto, column: 0, row: 0, column_span: 1, row_span: 1
+    })
+    for _ in 0..MEMOS { e.memos.push(Memo { space: Space { w: UNKNOWN, ..EMPTY }, outcome: plain(0.0) }) }
+    b
+}
+
+priv const EMPTY: Space = Space { w: 0.0, h: 0.0, basis: 0.0, min: 0.0, max: 0.0 }
+
+/// The bytes of `s`, or nothing if it is out of range.
+priv fn slice_of(tree: css.Tree, s: css.Slice) -> [u8] {
+    if s.start > s.end || s.end.to_u64() > tree.bytes.len() { return tree.bytes.view_of()[0..0] }
+    tree.bytes.view_of()[s.start.to_u64()..s.end.to_u64()]
+}
+
+/// Whether the tag is `name`, which is in lower case.
+priv fn is_tag(tree: css.Tree, node: u32, name: [u8]) -> bool {
+    let tag = slice_of(tree, tree.nodes[node].tag)
+    if tag.len() != name.len() { return false }
+    for i in 0..tag.len() { if (tag[i] | 32) != name[i] { return false } }
+    true
+}
+
+/// The children of each node as linked lists. Nodes with an impossible parent are left out.
+priv fn link(tree: css.Tree) -> Source {
+    let count = tree.nodes.len()
+    let first: Vec<u32> = Vec.with_capacity(count)
+    let next: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { first.push(NIL); next.push(NIL) }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let parent = tree.nodes[i].parent
+        if parent.to_u64() < i {
+            next[i] = first[parent]
+            first[parent] = i.to_u32()
+        }
+    }
+    Source { first, next, bytes: [], spans: [], solid: false, later: [] }
+}
+
+/// Adds the box of an element and all in it. `display: none` is the caller's to skip.
+priv fn add_element(mut e: Engine, mut from: Source, tree: css.Tree, styles: css.Styles, images: [base.Size], fonts: text.Fonts, node: u32, depth: u32) -> u32 {
+    let s = styles.of.view_of()[node.to_u64()]
+    let natural = if node.to_u64() < images.len() { images[node] } else { base.Size { w: 0.0, h: 0.0 } }
+    natural = base.Size { w: at_least_0(natural.w), h: at_least_0(natural.h) }
+    let image = natural.w > 0.0 || natural.h > 0.0 || is_tag(tree, node, b"img")
+    let kind = if image { Kind.Image } else { match s.display { .Flex => Kind.Flex, .Grid => Kind.Grid, _ => Kind.Block } }
+    let b = push_frame(mut e, node, kind, props_of(s, natural))
+    if image || depth >= MOST_DEPTH { return b }
+    if kind is .Grid {
+        e.frames[b].track_at = e.tracks.len().to_u32()
+        for t in s.columns { e.tracks.push(t) }
+        for t in s.rows { e.tracks.push(t) }
+        e.frames[b].explicit_columns = s.columns.len().to_u32()
+        e.frames[b].explicit_rows = s.rows.len().to_u32()
+        e.frames[b].auto_column = s.auto_columns
+        e.frames[b].auto_row = s.auto_rows
+    }
+    let last = NIL
+    add_children(mut e, mut from, tree, styles, images, fonts, b, node, mut last, depth + 1)
+    end_text(mut e, mut from, tree, styles, images, fonts, b, mut last, depth + 1)
+    if !(kind is .Block) { sort_by_order(mut e, b) }
+    if kind is .Grid { grid_items(mut e, b, styles.of.view_of()) }
+    b
+}
+
+/// Adds the children of `node`, an element that is `b` or inline in it. `last` is the last box in `b`.
+priv fn add_children(mut e: Engine, mut from: Source, tree: css.Tree, styles: css.Styles, images: [base.Size], fonts: text.Fonts, b: u32, node: u32, mut last: u32, depth: u32) {
+    let blocks = e.frames[b].kind is .Block
+    let c = from.first[node]
+    while c != NIL {
+        let n = tree.nodes[c]
+        let s = styles.of.view_of()[c.to_u64()]
+        if n.kind is .Text {
+            let bytes = slice_of(tree, n.text)
+            for ch in bytes { if !(ch is ' ' | '\n' | '\t' | '\r' | '\x0c') { from.solid = true; break } }
+            add_span(mut from, bytes, s.text, node)
+        } else if s.display is .None {
+        } else if s.position is .Absolute {
+            // Inside text it waits until the text is complete, before it it keeps its place.
+            if from.solid && blocks { from.later.push(c) } else {
+                end_text(mut e, mut from, tree, styles, images, fonts, b, mut last, depth)
+                let child = add_element(mut e, mut from, tree, styles, images, fonts, c, depth)
+                append(mut e, b, mut last, child)
+            }
+        } else if is_tag(tree, c, b"br") {
+            from.solid = true
+            add_span(mut from, BREAK, s.text, node)
+        } else {
+            let image = is_tag(tree, c, b"img") || (c.to_u64() < images.len() && (images[c].w > 0.0 || images[c].h > 0.0))
+            if blocks && s.display is .Inline && !image {
+                if depth < MOST_DEPTH { add_children(mut e, mut from, tree, styles, images, fonts, b, c, mut last, depth + 1) }
+            } else {
+                end_text(mut e, mut from, tree, styles, images, fonts, b, mut last, depth)
+                let child = add_element(mut e, mut from, tree, styles, images, fonts, c, depth)
+                e.frames[child].inline = blocks && s.display is .Inline | .InlineBlock
+                e.frames[child].isolated = !blocks || s.clip || !(s.display is .Block) || !(s.align_content is .Normal | .Auto)
+                append(mut e, b, mut last, child)
+            }
+        }
+        c = from.next[c]
+    }
+}
+
+priv fn append(mut e: Engine, b: u32, mut last: u32, child: u32) {
+    if last == NIL { e.frames[b].first = child } else { e.frames[last].next = child }
+    last = child
+    e.frames[b].children += 1
+}
+
+priv fn add_span(mut from: Source, bytes: [u8], style: base.TextStyle, node: u32) {
+    // Offsets are 32 bits.
+    if bytes.len() == 0 || from.bytes.len() + bytes.len() >= NIL.to_u64() { return }
+    let start = from.bytes.len().to_u32()
+    from.bytes.push_bytes(bytes)
+    from.spans.push(text.Span { start, end: from.bytes.len().to_u32(), style, node })
+}
+
+/// Makes a box of the text gathered so far, then adds the out-of-flow elements that were in it.
+priv fn end_text(mut e: Engine, mut from: Source, tree: css.Tree, styles: css.Styles, images: [base.Size], fonts: text.Fonts, b: u32, mut last: u32, depth: u32) {
+    let node = e.frames[b].node
+    if from.spans.len() > 0 {
+        let s = styles.of.view_of()[node.to_u64()]
+        if from.solid || (e.frames[b].kind is .Block && s.white_space is .Pre | .PreWrap) {
+            let child = push_frame(mut e, node, .Text, text_props(s.align))
+            e.frames[child].isolated = false
+            e.frames[child].paragraph = e.paragraphs.len().to_u32()
+            let options = text.Options {
+                white_space: s.white_space, word_break: s.word_break, align: s.align
+                ellipsis: s.ellipsis && s.clip && s.white_space is .NoWrap | .Pre
+                clamp: if s.display == .LineClamp { s.line_clamp } else { 0 }, strut: s.text
+            }
+            e.paragraphs.push(text.Paragraph.new(fonts, styles.families.view_of(), from.bytes.view_of(), from.spans.view_of(), options))
+            append(mut e, b, mut last, child)
+        }
+        from.bytes.clear()
+        from.spans.clear()
+        from.solid = false
+    }
+    if from.later.len() == 0 { return }
+    let later = std.mem.take(mut from.later)
+    for c in later {
+        let child = add_element(mut e, mut from, tree, styles, images, fonts, c, depth)
+        append(mut e, b, mut last, child)
+    }
+}
+
+/// Puts the children of a flex or grid container in the order that `order` gives.
+priv fn sort_by_order(mut e: Engine, b: u32) {
+    let any = false
+    let c = e.frames[b].first
+    while c != NIL { if e.frames[c].p.order != 0 { any = true }; c = e.frames[c].next }
+    if !any { return }
+    let list: Vec<(i32, u32)> = []
+    c = e.frames[b].first
+    while c != NIL { list.push((e.frames[c].p.order, c)); c = e.frames[c].next }
+    // Boxes are numbered in document order, which breaks the ties.
+    list.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    e.frames[b].first = list[0].1
+    for i in 0..list.len() { e.frames[list[i].1].next = if i + 1 < list.len() { list[i + 1].1 } else { NIL } }
+}

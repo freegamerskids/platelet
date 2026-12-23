@@ -1,0 +1,141 @@
+/// PNG scanline reconstruction. Rows have at least 16 readable bytes past `n`, so three- and
+/// four-byte pixels move as words.
+namespace picture
+
+@overflow(wrap) @inline(always)
+priv fn add_bytes4(a: u32, b: u32) -> u32 {
+    ((a & 0x7f7f_7f7f) + (b & 0x7f7f_7f7f)) ^ ((a ^ b) & 0x8080_8080)
+}
+
+/// Reconstructs `raw` into `cur`, given the row above.
+priv fn unfilter(kind: u8, raw: [u8], prev: [u8], mut cur: [u8], n: u64, bpp: u64) fails { Fault } {
+    match kind {
+        0 => { let _ = std.slice.copy_bytes(mut cur[0..n], raw[0..n]) },
+        1 => unfilter_sub(raw, mut cur, n, bpp),
+        2 => unfilter_up(raw, prev, mut cur, n),
+        3 => unfilter_average(raw, prev, mut cur, n, bpp),
+        4 => {
+            if bpp == 3 || bpp == 4 { unfilter_paeth_px(raw, prev, mut cur, n, bpp) } else { unfilter_paeth(raw, prev, mut cur, n, bpp) }
+        },
+        _ => fail Fault.DecodeFailed,
+    }
+}
+
+@overflow(wrap)
+priv fn unfilter_sub(raw: [u8], mut cur: [u8], n: u64, bpp: u64) {
+    // Running sums of four pixels at a time: over two, over four, then onto the last sum before.
+    let left = std.simd.u8x16.splat(0)
+    let at: u64 = 0
+    if bpp == 4 {
+        while at < n {
+            let v = std.simd.u8x16.load(raw, at)
+            v += std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]))
+            v += std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7]))
+            v += left
+            std.simd.u8x16.store(v, mut cur, at)
+            left = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15]))
+            at += 16
+        }
+        return
+    }
+    if bpp == 3 {
+        while at < n {
+            let v = std.simd.u8x16.load(raw, at)
+            v += std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]))
+            v += std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+            v += left
+            std.simd.u8x16.store(v, mut cur, at)
+            left = std.simd.u8x16.swizzle(v, std.simd.u8x16.from_array([9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9]))
+            at += 12
+        }
+        return
+    }
+    for i in 0..n { cur[i] = raw[i] + (if i < bpp { 0 } else { cur[i - bpp] }) }
+}
+
+@overflow(wrap)
+priv fn unfilter_up(raw: [u8], prev: [u8], mut cur: [u8], n: u64) {
+    let at: u64 = 0
+    while at < n {
+        std.simd.u8x16.store(std.simd.u8x16.load(raw, at) + std.simd.u8x16.load(prev, at), mut cur, at)
+        at += 16
+    }
+}
+
+@overflow(wrap)
+priv fn unfilter_average(raw: [u8], prev: [u8], mut cur: [u8], n: u64, bpp: u64) {
+    if bpp == 3 || bpp == 4 {
+        let left: u32 = 0
+        let at: u64 = 0
+        while at < n {
+            let up = std.bytes.load_u32_le(prev, at)
+            let mean = (left & up) + (((left ^ up) & 0xfefe_fefe) >> 1)
+            left = add_bytes4(mean, std.bytes.load_u32_le(raw, at))
+            std.bytes.store_u32_le_slice(mut cur, at, left)
+            at += bpp
+        }
+        return
+    }
+    for i in 0..n {
+        let left = if i < bpp { 0u32 } else { cur[i - bpp].to_u32() }
+        cur[i] = raw[i] + ((left + prev[i].to_u32()) >> 1).to_u8()
+    }
+}
+
+@overflow(wrap) @inline(always)
+priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let pa = (b - c).abs()
+    let pb = (a - c).abs()
+    let pc = (a + b - c - c).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+@overflow(wrap)
+priv fn unfilter_paeth(raw: [u8], prev: [u8], mut cur: [u8], n: u64, bpp: u64) {
+    for i in 0..n {
+        let a = if i < bpp { 0i32 } else { cur[i - bpp].to_i32() }
+        let c = if i < bpp { 0i32 } else { prev[i - bpp].to_i32() }
+        cur[i] = raw[i] + paeth(a, prev[i].to_i32(), c).to_u8()
+    }
+}
+
+/// One pixel as four 16-bit lanes (the upper four repeat zero).
+@inline(always)
+priv fn px_lanes(word: u32) -> simd<i16, 8> {
+    let t = [0u8; 16]
+    std.simd.u32x4.store(std.simd.u32x4.splat(word), mut t, 0)
+    as_i16x8(std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), std.simd.u8x16.from_array([0, 16, 1, 16, 2, 16, 3, 16, 16, 16, 16, 16, 16, 16, 16, 16])))
+}
+
+@inline(always)
+priv fn as_u8x16(v: simd<i16, 8>) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.i16x8.store(v, mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Each pixel waits for the one before, so what counts is how few steps lead from `a` to the next
+/// `a`: this finds the predictor with comparisons, without the three distances.
+@overflow(wrap)
+priv fn unfilter_paeth_px(raw: [u8], prev: [u8], mut cur: [u8], n: u64, bpp: u64) {
+    let order = std.simd.u8x16.from_array([0, 2, 4, 6, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16])
+    let a = std.simd.i16x8.splat(0)
+    let c = std.simd.i16x8.splat(0)
+    let at: u64 = 0
+    while at < n {
+        let b = px_lanes(std.bytes.load_u32_le(prev, at))
+        let x = px_lanes(std.bytes.load_u32_le(raw, at))
+        let least = std.simd.i16x8.min(a, b)
+        let most = std.simd.i16x8.max(a, b)
+        let edge = c + c + c - (a + b)
+        let pred = std.simd.i16x8.select(edge <= least, most, std.simd.i16x8.select(most <= edge, least, c))
+        // The odd bytes are zero on both sides, so adding bytes is adding lanes modulo 256.
+        let sum = as_u8x16(x) + as_u8x16(pred)
+        a = as_i16x8(sum)
+        c = b
+        let t = [0u8; 16]
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(sum, order), mut t, 0)
+        std.bytes.store_u32_le_slice(mut cur, at, std.bytes.load_u32_le(t, 0))
+        at += bpp
+    }
+}

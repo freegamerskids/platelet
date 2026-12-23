@@ -1,0 +1,641 @@
+/// Grid: placement (section 8 of the specification) and track sizing (section 12).
+namespace layout
+
+/// Most tracks in one direction. Items beyond it go into the last ones.
+priv const MOST_TRACKS: i64 = 1000
+
+@derive(Copy, Eq)
+priv enum Least { Fixed, Auto, MinContent, MaxContent }
+@derive(Copy, Eq)
+priv enum Most { Fixed, Auto, MinContent, MaxContent, Flex }
+
+/// A track being sized.
+@derive(Copy)
+priv struct Sized {
+    least: Least
+    most: Most
+    fr: f32
+    size: f32
+    limit: f32
+    /// Growth of the item, and of the group of items, being distributed.
+    growth: f32
+    planned: f32
+    frozen: bool
+    /// Its limit was just set by content, so it may still grow.
+    fresh: bool
+    at: f32
+}
+
+/// What a grid item wants in one direction, margins included.
+@derive(Copy)
+priv struct Cell { b: u32, start: u64, span: u64, least: f32, min: f32, max: f32, flexible: bool }
+
+/// Resolves a placement to a 0-based line, which may be before the grid, and a span.
+priv fn grid_line(p: css.Placement, explicit: i64) -> (Option<i64>, i64) {
+    let start: Option<i64> = if p.start == 0 { .None }
+        else if p.start > 0 { .Some(std.num.min(p.start.to_i64() - 1, MOST_TRACKS - 1)) }
+        else { .Some(std.num.max(explicit + 1 + p.start.to_i64(), -MOST_TRACKS)) }
+    (start, std.num.clamp(p.span.to_i64(), 1, MOST_TRACKS))
+}
+
+/// Which cells are taken. It grows as items need it.
+priv struct Taken { cells: Vec<bool>, columns: u64, rows: u64,
+    /// Rows that items reach, also when there was no work left to mark them.
+    reach: i64 }
+
+/// Makes room for `columns` and `rows`, keeping what is there.
+priv fn Taken.grow(mut t: Taken, columns: u64, rows: u64) {
+    if columns > t.columns {
+        let wide = std.num.max(columns, t.columns * 2)
+        let cells: Vec<bool> = Vec.with_capacity(wide * t.rows)
+        for y in 0..t.rows {
+            for x in 0..wide { cells.push(x < t.columns && t.cells[y * t.columns + x]) }
+        }
+        t.cells = cells
+        t.columns = wide
+    }
+    while t.rows < rows {
+        for _ in 0..t.columns { t.cells.push(false) }
+        t.rows += 1
+    }
+}
+
+priv fn Taken.free(t: Taken, column: u64, row: u64, columns: u64, rows: u64) -> bool {
+    for y in row..std.num.min(row + rows, t.rows) {
+        for x in column..std.num.min(column + columns, t.columns) { if t.cells[y * t.columns + x] { return false } }
+    }
+    true
+}
+
+priv fn Taken.take(mut t: Taken, column: u64, row: u64, columns: u64, rows: u64) {
+    t.grow(column + columns, row + rows)
+    for y in row..row + rows {
+        for x in column..column + columns { t.cells[y * t.columns + x] = true }
+    }
+}
+
+@derive(Copy)
+priv struct Spot { b: u32, column: Option<i64>, columns: i64, row: Option<i64>, rows: i64 }
+
+/// Gives every item of the grid `b` its cell (row by row, as `grid-auto-flow: row`).
+priv fn grid_items(mut e: Engine, b: u32, styles: [css.Style]) {
+    let explicit_columns = e.frames[b].explicit_columns.to_i64()
+    let explicit_rows = e.frames[b].explicit_rows.to_i64()
+    let spots: Vec<Spot> = []
+    let left: i64 = 0
+    let above: i64 = 0
+    let right = std.num.max(explicit_columns, 1)
+    let below = explicit_rows
+    let c = e.frames[b].first
+    while c != NIL {
+        if e.frames[c].p.position != css.Position.Absolute {
+            let auto = css.Placement { start: 0, span: 1 }
+            let is_text = e.frames[c].kind is .Text
+            let node = e.frames[c].node
+            let (column, columns) = grid_line(if is_text { auto } else { styles[node].column }, explicit_columns)
+            let (row, rows) = grid_line(if is_text { auto } else { styles[node].row }, explicit_rows)
+            if column is .Some(x) { left = std.num.min(left, x); right = std.num.max(right, x + columns) }
+            else { right = std.num.max(right, columns) }
+            if row is .Some(y) { above = std.num.min(above, y); below = std.num.max(below, y + rows) }
+            spots.push(Spot { b: c, column, columns, row, rows })
+        }
+        c = e.frames[c].next
+    }
+    // Shift so that the first implicit track is 0, and stay within the limit.
+    let columns = std.num.min(right - left, MOST_TRACKS)
+    for s in mut spots {
+        s.columns = std.num.min(s.columns, columns)
+        s.rows = std.num.min(s.rows, MOST_TRACKS)
+        if s.column is .Some(x) { s.column = .Some(std.num.min(x - left, columns - s.columns)) }
+        if s.row is .Some(y) { s.row = .Some(std.num.min(y - above, MOST_TRACKS - s.rows)) }
+    }
+    let taken = Taken { cells: [], columns: columns.to_u64(), rows: 0, reach: 0 }
+    let last_row = MOST_TRACKS - 1
+    // Items with both lines, then with a row, then the rest in order.
+    for s in spots {
+        if s.row is .Some(y) && s.column is .Some(x) { put(mut e, mut taken, s, x, y) }
+    }
+    let reached: Vec<i64> = []
+    for s in spots {
+        if s.column is .Some(_) { continue }
+        let .Some(y) = s.row else { continue }
+        while reached.len().to_i64() <= y { reached.push(0) }
+        let x = reached[y.to_u64()]
+        while x + s.columns < MOST_TRACKS && !fits(mut e, taken, s, x, y) { x += 1 }
+        x = std.num.min(x, MOST_TRACKS - s.columns)
+        columns = std.num.max(columns, x + s.columns)
+        put(mut e, mut taken, s, x, y)
+        reached[y.to_u64()] = x + s.columns
+    }
+    let at_column: i64 = 0
+    let at_row: i64 = 0
+    for s in spots {
+        if s.row is .Some(_) { continue }
+        let end_row = last_row + 1 - s.rows
+        if s.column is .Some(x) {
+            if x < at_column { at_row += 1 }
+            at_column = x
+            while at_row < end_row && !fits(mut e, taken, s, x, at_row) { at_row += 1 }
+        } else {
+            loop {
+                if at_column + s.columns > columns { at_column = 0; at_row += 1 }
+                if at_row >= end_row || fits(mut e, taken, s, at_column, at_row) { break }
+                at_column += 1
+            }
+        }
+        at_row = std.num.min(at_row, end_row)
+        put(mut e, mut taken, s, at_column, at_row)
+    }
+    let rows = std.num.clamp(std.num.max(taken.reach, below - above), 0, MOST_TRACKS)
+    e.frames[b].lead_columns = std.num.min(-left, columns).to_u32()
+    e.frames[b].lead_rows = std.num.min(-above, rows).to_u32()
+    e.frames[b].columns = columns.to_u32()
+    e.frames[b].rows = rows.to_u32()
+}
+
+priv fn fits(mut e: Engine, taken: Taken, s: Spot, x: i64, y: i64) -> bool {
+    let cost = (s.columns * s.rows).to_u64()
+    if e.work < cost { e.work = 0; return true }
+    e.work -= cost
+    taken.free(x.to_u64(), y.to_u64(), s.columns.to_u64(), s.rows.to_u64())
+}
+
+priv fn put(mut e: Engine, mut taken: Taken, s: Spot, x: i64, y: i64) {
+    taken.reach = std.num.max(taken.reach, y + s.rows)
+    let cost = (s.columns * s.rows).to_u64()
+    if e.work >= cost {
+        e.work -= cost
+        taken.take(x.to_u64(), y.to_u64(), s.columns.to_u64(), s.rows.to_u64())
+    } else { e.work = 0 }
+    e.frames[s.b].column = x.to_u32()
+    e.frames[s.b].row = y.to_u32()
+    e.frames[s.b].column_span = s.columns.to_u32()
+    e.frames[s.b].row_span = s.rows.to_u32()
+}
+
+/// Pushes the tracks of one direction, with the sizes they start with. `size` is what percentages
+/// refer to.
+priv fn push_tracks(mut e: Engine, b: u32, columns: bool, size: f32) {
+    let f = e.frames[b]
+    let count = if columns { f.columns } else { f.rows }
+    let lead = if columns { f.lead_columns } else { f.lead_rows }
+    let explicit = if columns { f.explicit_columns } else { f.explicit_rows }
+    let from = f.track_at + if columns { 0 } else { f.explicit_columns }
+    let auto = if columns { f.auto_column } else { f.auto_row }
+    for i in 0..count {
+        let track = if i >= lead && i - lead < explicit { e.tracks[from + i - lead] } else { auto }
+        let s = Sized {
+            least: .Auto, most: .Auto, fr: 0.0, size: 0.0, limit: LIMIT
+            growth: 0.0, planned: 0.0, frozen: false, fresh: false, at: 0.0
+        }
+        match track {
+            .Auto => {}
+            .MinContent => { s.least = .MinContent; s.most = .MinContent }
+            .MaxContent => { s.least = .MaxContent; s.most = .MaxContent }
+            .Fixed(l) => {
+                let v = length(l, size)
+                if v >= 0.0 { s.least = .Fixed; s.most = .Fixed; s.size = v; s.limit = v }
+            }
+            .Fr(f) => { s.most = .Flex; s.fr = larger(clean(f), 0.0); s.limit = 0.0 }
+            .MinMax(l, f) => {
+                let v = length(l, size)
+                if v >= 0.0 { s.least = .Fixed; s.size = v }
+                s.most = .Flex
+                s.fr = larger(clean(f), 0.0)
+                s.limit = s.size
+            }
+        }
+        e.sizes.push(s)
+    }
+}
+
+/// The five ways items push tracks apart, in the order they apply.
+@derive(Copy, Eq)
+priv enum Phase { Least, MinContent, MaxContent, LimitMin, LimitMax }
+
+/// Whether `s` takes part in `phase`.
+priv fn affected(s: Sized, phase: Phase, flexible: bool) -> bool {
+    if flexible != (s.most is .Flex) { return false }
+    match phase {
+        .Least => !(s.least is .Fixed)
+        .MinContent => s.least is .MinContent | .MaxContent
+        .MaxContent => s.least is .MaxContent
+        .LimitMin => s.most is .Auto | .MinContent | .MaxContent
+        .LimitMax => s.most is .Auto | .MaxContent
+    }
+}
+
+/// Grows the affected tracks under `c` to make room for it, into their `planned`.
+priv fn make_room(mut e: Engine, from: u64, c: Cell, gap: f32, phase: Phase) {
+    let limits = phase is .LimitMin | .LimitMax
+    let want = match phase {
+        .Least => c.least
+        .MinContent | .LimitMin => c.min
+        .MaxContent | .LimitMax => c.max
+    }
+    let space = want - gap * (c.span - 1).to_f32()
+    let range = from + c.start..from + c.start + c.span
+    let count: u64 = 0
+    let factors: f32 = 0.0
+    for i in range {
+        let s = e.sizes[i]
+        space -= if limits && s.limit < LIMIT { s.limit } else { s.size }
+        e.sizes[i].growth = 0.0
+        if affected(s, phase, c.flexible) { count += 1; factors += s.fr }
+    }
+    if count == 0 || space <= 0.0 { return }
+    if c.flexible {
+        // By flex factor, without limits.
+        for i in range {
+            let s = e.sizes[i]
+            if !affected(s, phase, true) { continue }
+            let part = if factors > 0.0 { space * (s.fr / factors) } else { space / count.to_f32() }
+            e.sizes[i].planned = larger(s.planned, part)
+        }
+        return
+    }
+    // Equally, up to the growth limits.
+    for i in range {
+        let s = e.sizes[i]
+        e.sizes[i].frozen = !affected(s, phase, false) || (limits && s.limit < LIMIT && !s.fresh)
+    }
+    loop {
+        let open: u64 = 0
+        let room = LIMIT
+        for i in range {
+            let s = e.sizes[i]
+            if s.frozen { continue }
+            open += 1
+            if !limits { room = smaller(room, larger(s.limit - s.size - s.growth, 0.0)) }
+        }
+        if open == 0 || space <= 0.0 { break }
+        let share = space / open.to_f32()
+        let step = smaller(share, room)
+        for i in range {
+            if e.sizes[i].frozen { continue }
+            e.sizes[i].growth += step
+            let s = e.sizes[i]
+            if !limits && s.limit - s.size - s.growth <= step * 0.000001 { e.sizes[i].frozen = true }
+        }
+        if share <= room { space = 0.0; break }
+        space -= step * open.to_f32()
+    }
+    if space > 0.0 {
+        // Beyond the limits, first where the content may set them.
+        let soft: u64 = 0
+        for i in range {
+            let s = e.sizes[i]
+            if affected(s, phase, false) && soft_limit(s, phase) { soft += 1 }
+        }
+        let share = space / if soft > 0 { soft } else { count }.to_f32()
+        for i in range {
+            let s = e.sizes[i]
+            if affected(s, phase, false) && (soft == 0 || soft_limit(s, phase)) { e.sizes[i].growth += share }
+        }
+    }
+    for i in range {
+        let s = e.sizes[i]
+        if affected(s, phase, false) { e.sizes[i].planned = larger(s.planned, s.growth) }
+    }
+}
+
+priv fn soft_limit(s: Sized, phase: Phase) -> bool {
+    match phase {
+        .Least | .MinContent => s.most is .Auto | .MinContent | .MaxContent
+        .MaxContent => s.most is .Auto | .MaxContent
+        _ => true
+    }
+}
+
+/// Runs the phases for the items `e.cells[cells..to]`, which all have the same span or are flexible.
+priv fn grow_group(mut e: Engine, from: u64, count: u64, cells: u64, to: u64, gap: f32) {
+    for phase in [Phase.Least, Phase.MinContent, Phase.MaxContent, Phase.LimitMin, Phase.LimitMax] {
+        let limits = phase is .LimitMin | .LimitMax
+        if limits && e.cells[cells].flexible { return }
+        for i in from..from + count { e.sizes[i].planned = 0.0 }
+        for k in cells..to {
+            let c = e.cells[k]
+            e.work = if e.work > c.span { e.work - c.span } else { 0 }
+            if e.work > 0 { make_room(mut e, from, c, gap, phase) }
+        }
+        for i in from..from + count {
+            let s = e.sizes[i]
+            if limits {
+                let endless = s.limit >= LIMIT
+                if s.planned > 0.0 || (endless && phase is .LimitMin && affected(s, phase, false) && spanned(e, i - from, cells, to)) {
+                    s.limit = if endless { s.size } else { s.limit } + s.planned
+                }
+                s.fresh = phase is .LimitMin && endless && s.limit < LIMIT
+            } else {
+                s.size = clean(s.size + s.planned)
+                if s.limit < s.size { s.limit = s.size }
+            }
+            e.sizes[i] = s
+        }
+    }
+}
+
+priv fn spanned(e: Engine, track: u64, cells: u64, to: u64) -> bool {
+    for k in cells..to {
+        let c = e.cells[k]
+        if track >= c.start && track < c.start + c.span { return true }
+    }
+    false
+}
+
+/// The size of an `fr` that fills `space` with the tracks `from..to` (section 12.7.1).
+priv fn find_fr(mut e: Engine, from: u64, to: u64, space: f32, gap: f32) -> f32 {
+    for i in from..to { e.sizes[i].frozen = !(e.sizes[i].most is .Flex) }
+    for _ in from..to + 1 {
+        let left = space - gap * (to - from - 1).to_f32()
+        let factors: f32 = 0.0
+        for i in from..to {
+            let s = e.sizes[i]
+            if s.frozen { left -= s.size } else { factors += s.fr }
+        }
+        let fr = larger(left, 0.0) / larger(factors, 1.0)
+        let again = false
+        for i in from..to {
+            let s = e.sizes[i]
+            if !s.frozen && fr * s.fr < s.size { e.sizes[i].frozen = true; again = true }
+        }
+        if !again { return fr }
+    }
+    0.0
+}
+
+/// Sizes the tracks pushed at `from` for the items in `e.cells[cells..]`. `space` is [[UNKNOWN]] when the
+/// content decides, then `least` and `most` limit the sum, and
+/// `tight` asks for the smallest one. Returns the sum with gaps.
+priv fn size_tracks(mut e: Engine, from: u64, cells: u64, gap: f32, space: f32, least: f32, most: f32, tight: bool, stretch: bool) -> f32 {
+    let end = e.sizes.len()
+    let count = end - from
+    e.work = if e.work > count { e.work - count } else { 0 }
+    if count == 0 { return 0.0 }
+    let gaps = gap * (count - 1).to_f32()
+    let last = e.cells.len()
+    // Items by span, with those over flexible tracks at the end.
+    for k in cells..last {
+        let c = e.cells[k]
+        for i in from + c.start..from + c.start + c.span { if e.sizes[i].most is .Flex { e.cells[k].flexible = true } }
+    }
+    let view = e.cells.items.slice_mut(cells, last)
+    view.sort_by { a, b => if a.flexible != b.flexible { if b.flexible { Ordering.Less } else { Ordering.Greater } } else if a.flexible { Ordering.Equal } else { a.span.cmp(b.span) } }
+    let k = cells
+    while k < last {
+        let to = k + 1
+        while to < last && e.cells[to].flexible == e.cells[k].flexible && (e.cells[k].flexible || e.cells[to].span == e.cells[k].span) { to += 1 }
+        grow_group(mut e, from, count, k, to, gap)
+        k = to
+    }
+    for i in from..end { if e.sizes[i].limit >= LIMIT { e.sizes[i].limit = e.sizes[i].size } }
+
+    // Maximize.
+    let sum = gaps
+    for i in from..end { sum += e.sizes[i].size }
+    if space >= 0.0 { fill_up(mut e, from, end, space - sum) }
+    else if !tight { for i in from..end { e.sizes[i].size = e.sizes[i].limit } }
+
+    // Flexible tracks.
+    let flexible = false
+    for i in from..end { if e.sizes[i].most is .Flex { flexible = true } }
+    if flexible && !(space < 0.0 && tight) {
+        let fr = if space >= 0.0 { find_fr(mut e, from, end, space, gap) } else {
+            let v: f32 = 0.0
+            for i in from..end {
+                let s = e.sizes[i]
+                if s.most is .Flex { v = larger(v, s.size / larger(s.fr, 1.0)) }
+            }
+            for k in cells..last {
+                let c = e.cells[k]
+                if c.flexible { v = larger(v, find_fr(mut e, from + c.start, from + c.start + c.span, c.max, gap)) }
+            }
+            let all = gaps
+            for i in from..end { let s = e.sizes[i]; all += if s.most is .Flex { larger(s.size, v * s.fr) } else { s.size } }
+            if all < least { find_fr(mut e, from, end, least, gap) } else if all > most { find_fr(mut e, from, end, most, gap) } else { v }
+        }
+        for i in from..end {
+            let s = e.sizes[i]
+            if s.most is .Flex { e.sizes[i].size = larger(s.size, clean(fr * s.fr)) }
+        }
+    }
+    sum = gaps
+    let autos: u64 = 0
+    for i in from..end {
+        sum += e.sizes[i].size
+        if e.sizes[i].most is .Auto { autos += 1 }
+    }
+    let goal = if space >= 0.0 { space } else { least }
+    if stretch && autos > 0 && goal > sum {
+        let share = (goal - sum) / autos.to_f32()
+        for i in from..end { if e.sizes[i].most is .Auto { e.sizes[i].size += share } }
+        sum = goal
+    }
+    sum
+}
+
+/// Shares `space` equally among tracks below their limits.
+priv fn fill_up(mut e: Engine, from: u64, to: u64, space: f32) {
+    let left = space
+    for i in from..to { e.sizes[i].frozen = e.sizes[i].limit <= e.sizes[i].size }
+    for _ in from..to {
+        let open: u64 = 0
+        for i in from..to { if !e.sizes[i].frozen { open += 1 } }
+        if open == 0 || left <= 0.0 { return }
+        let share = left / open.to_f32()
+        let capped = false
+        for i in from..to {
+            let s = e.sizes[i]
+            if s.frozen || s.limit - s.size > share { continue }
+            left -= s.limit - s.size
+            e.sizes[i].size = s.limit
+            e.sizes[i].frozen = true
+            capped = true
+        }
+        if !capped {
+            for i in from..to { if !e.sizes[i].frozen { e.sizes[i].size += share } }
+            return
+        }
+    }
+}
+
+/// Pushes what the items want from the columns.
+priv fn column_cells(mut e: Engine, b: u32, from: u64) {
+    let basis = inner_height(e, b)
+    let c = e.frames[b].first
+    while c != NIL {
+        let f = e.frames[c]
+        if f.p.position != css.Position.Absolute {
+            let r = contribution(mut e, c, UNKNOWN, basis)
+            let p = f.p
+            let pad = across(padding_of(p, UNKNOWN))
+            let m = across(margins_of(p, UNKNOWN))
+            let least = r.min
+            if p.width.auto || p.width.pct != 0.0 {
+                if !p.min_width.auto { least = border_min(p, p.min_width, UNKNOWN, pad) + m }
+                else if p.clip { least = pad + m }
+                else { least = automatic(e, from, f.column.to_u64(), f.column_span.to_u64(), r.min, pad + m) }
+            }
+            e.cells.push(Cell { b: c, start: f.column.to_u64(), span: f.column_span.to_u64(), least: smaller(least, larger(r.min, pad + m)), min: r.min, max: r.max, flexible: false })
+        }
+        c = f.next
+    }
+}
+
+/// The automatic minimum size: the content's in `auto` tracks, and at most the size of fixed ones.
+priv fn automatic(e: Engine, from: u64, start: u64, span: u64, content: f32, none: f32) -> f32 {
+    let any = false
+    let flexible = false
+    let fixed: f32 = 0.0
+    let all_fixed = true
+    for i in from + start..from + start + span {
+        let s = e.sizes[i]
+        if s.least is .Auto { any = true }
+        if s.most is .Flex { flexible = true }
+        if s.most is .Fixed { fixed += s.limit } else { all_fixed = false }
+    }
+    if !any || (flexible && span > 1) { return none }
+    if all_fixed { larger(smaller(content, fixed), none) } else { content }
+}
+
+priv fn grid_widths(mut e: Engine, b: u32) -> Range {
+    let p = e.frames[b].p
+    let gap = larger(offset(p.column_gap, UNKNOWN), 0.0)
+    let out: [f32; 2] = [0.0, 0.0]
+    for i in 0..2 {
+        let from = e.sizes.len()
+        let cells = e.cells.len()
+        push_tracks(mut e, b, true, UNKNOWN)
+        column_cells(mut e, b, from)
+        out[i] = size_tracks(mut e, from, cells, gap, UNKNOWN, 0.0, LIMIT, i == 0, false)
+        e.sizes.truncate(from)
+        e.cells.truncate(cells)
+    }
+    Range { min: out[0], max: larger(out[0], out[1]) }
+}
+
+/// Moves the tracks from `from` to their places, given the space around them.
+priv fn put_tracks(mut e: Engine, from: u64, to: u64, align: css.Align, space: f32, sum: f32, gap: f32) {
+    let (at, between) = spread(align, space - sum, to - from, false)
+    for i in from..to {
+        e.sizes[i].at = at
+        at += e.sizes[i].size + gap + between
+    }
+}
+
+/// The area of `f` in tracks at `from`: where it starts and its size.
+priv fn area(e: Engine, from: u64, start: u32, span: u32) -> (f32, f32) {
+    let first = e.sizes[from + start.to_u64()]
+    let last = e.sizes[from + start.to_u64() + span.to_u64() - 1]
+    (first.at, last.at + last.size - first.at)
+}
+
+/// The item's space in an area. An unknown height leaves it `auto`.
+priv fn grid_fit(mut e: Engine, c: u32, parent: Props, w: f32, h: f32) -> Space {
+    set_padding(mut e, c, w)
+    let p = e.frames[c].p
+    let m = margins_of(p, w)
+    let image = e.frames[c].kind is .Image
+    let justify = own_justify(p, parent)
+    let align = own_block_align(p, parent)
+    let fill = !p.margin.left.auto && !p.margin.right.auto && (justify is .Stretch || (justify is .Normal && !image))
+    let tall = h >= 0.0 && !p.margin.top.auto && !p.margin.bottom.auto && (align is .Stretch || (align is .Normal && !image && p.ratio <= 0.0))
+    fit(mut e, c, base.Size { w, h }, w - across(m), fill, if tall { larger(h - down(m), 0.0) } else { UNKNOWN })
+}
+
+priv fn relative_rows(e: Engine, b: u32) -> bool {
+    let f = e.frames[b]
+    if f.p.row_gap.pct != 0.0 { return true }
+    let at = f.track_at + f.explicit_columns
+    for i in at..at + f.explicit_rows {
+        if e.tracks[i] is .Fixed(l) { if l.pct != 0.0 { return true } }
+    }
+    false
+}
+
+/// Pushes the rows of `b` and sizes them for its items, given the columns at `from`. Percentages refer
+/// to `size`; `inner` is the height to fill, if known. Returns the sum.
+priv fn size_rows(mut e: Engine, b: u32, from: u64, size: f32, gap: f32, inner: f32, space: Space) -> f32 {
+    let p = e.frames[b].p
+    let pad = e.frames[b].pad
+    let rows = e.sizes.len()
+    let cells = e.cells.len()
+    push_tracks(mut e, b, false, size)
+    let c = e.frames[b].first
+    while c != NIL {
+        let f = e.frames[c]
+        if f.p.position != css.Position.Absolute {
+            let (_, w) = area(e, from, f.column, f.column_span)
+            let s = grid_fit(mut e, c, p, w, UNKNOWN)
+            let h = if s.h >= 0.0 { s.h } else { run(mut e, c, s, false).h }
+            let m = down(margins_of(f.p, w))
+            let own = down(e.frames[c].pad) + m
+            let least = h + m
+            if f.p.height.auto || f.p.height.pct != 0.0 {
+                if !f.p.min_height.auto { least = border_min(f.p, f.p.min_height, UNKNOWN, down(e.frames[c].pad)) + m }
+                else if f.p.clip { least = own }
+                else { least = automatic(e, rows, f.row.to_u64(), f.row_span.to_u64(), least, own) }
+            }
+            e.cells.push(Cell { b: c, start: f.row.to_u64(), span: f.row_span.to_u64(), least, min: h + m, max: h + m, flexible: false })
+        }
+        c = f.next
+    }
+    let least = larger(space.min - down(pad), 0.0)
+    let most = larger(space.max - down(pad), 0.0)
+    let stretch = p.align_content is .Normal | .Stretch | .Auto
+    let sum = size_tracks(mut e, rows, cells, gap, inner, least, most, false, stretch)
+    e.cells.truncate(cells)
+    sum
+}
+
+/// Returns the border box height.
+priv fn grid(mut e: Engine, b: u32, space: Space, place: bool) -> f32 {
+    let p = e.frames[b].p
+    let pad = e.frames[b].pad
+    let cw = larger(space.w - across(pad), 0.0)
+    let ch = if space.h >= 0.0 { larger(space.h - down(pad), 0.0) } else { UNKNOWN }
+    let gap = larger(length(p.column_gap, cw), 0.0)
+    let basis = if space.basis >= 0.0 { larger(space.basis - down(pad), 0.0) } else { UNKNOWN }
+
+    let from = e.sizes.len()
+    let cells = e.cells.len()
+    push_tracks(mut e, b, true, cw)
+    column_cells(mut e, b, from)
+    let wide = size_tracks(mut e, from, cells, gap, cw, 0.0, LIMIT, false, p.justify_content is .Normal | .Stretch | .Auto)
+    e.cells.truncate(cells)
+    let rows = e.sizes.len()
+    put_tracks(mut e, from, rows, p.justify_content, cw, wide, gap)
+
+    let gap_y = larger(length(p.row_gap, basis), 0.0)
+    let sum = size_rows(mut e, b, from, basis, gap_y, ch, space)
+    let height = if ch >= 0.0 { ch } else { within(sum, larger(space.min - down(pad), 0.0), larger(space.max - down(pad), 0.0)) }
+    if place && basis < 0.0 && relative_rows(e, b) {
+        // Percentages count now that the height is known, which stays.
+        e.sizes.truncate(rows)
+        gap_y = larger(length(p.row_gap, height), 0.0)
+        sum = size_rows(mut e, b, from, height, gap_y, height, space)
+    }
+    if place {
+        let end = e.sizes.len()
+        put_tracks(mut e, rows, end, p.align_content, height, sum, gap_y)
+        let c = e.frames[b].first
+        while c != NIL {
+            let f = e.frames[c]
+            if f.p.position != css.Position.Absolute {
+                let (x, w) = area(e, from, f.column, f.column_span)
+                let (y, h) = area(e, rows, f.row, f.row_span)
+                let s = grid_fit(mut e, c, p, w, h)
+                let tall = run(mut e, c, s, true).h
+                let m = margins_of(f.p, w)
+                let justify = own_justify(f.p, p)
+                let align = own_block_align(f.p, p)
+                // Percentages of its insets refer to the area.
+                e.frames[c].x = pad.left + x + m.left + shift(f.p.inset.left, f.p.inset.right, w, f.p) + nudge(justify, w - s.w - across(m), f.p.margin.left.auto, f.p.margin.right.auto)
+                e.frames[c].y = pad.top + y + m.top + shift(f.p.inset.top, f.p.inset.bottom, h, f.p) + nudge(align, h - tall - down(m), f.p.margin.top.auto, f.p.margin.bottom.auto)
+            }
+            c = f.next
+        }
+    }
+    e.sizes.truncate(from)
+    height + down(pad)
+}

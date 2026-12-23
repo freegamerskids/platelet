@@ -1,0 +1,532 @@
+/// The box tree and what every formatting context shares: lengths, content widths, box sizes.
+namespace layout
+
+/// The largest length, as in Chrome. Keeps every sum and product finite.
+priv const LIMIT: f32 = 33_554_432.0
+/// A size that isn't known yet: a percentage of it is `auto`.
+priv const UNKNOWN: f32 = -1.0
+priv const NIL: u32 = 4_294_967_295
+/// Slack for sums of fractions that should fit exactly; Chrome's smallest unit.
+priv const UNIT: f32 = 0.015625
+/// Measurements kept per box.
+priv const MEMOS: u64 = 4
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Block, Flex, Grid, Text, Image }
+
+/// The part of [[css.Style]] that layout reads, with NaN and infinities removed.
+@derive(Copy)
+priv struct Props {
+    position: css.Position
+    inset: css.Edges<css.Len>
+    width: css.Len
+    height: css.Len
+    min_width: css.Len
+    min_height: css.Len
+    max_width: css.Len
+    max_height: css.Len
+    /// Width over height, from `aspect-ratio` or the image; 0 for none.
+    ratio: f32
+    /// Whether `ratio` is of the border box.
+    ratio_border: bool
+    /// The image's own size.
+    natural: base.Size
+    border_box: bool
+    margin: css.Edges<css.Len>
+    padding: css.Edges<css.Len>
+    border: css.Edges<f32>
+    clip: bool
+    direction: css.Direction
+    wrap: css.Wrap
+    grow: f32
+    shrink: f32
+    basis: css.Len
+    align_items: css.Align
+    align_self: css.Align
+    align_content: css.Align
+    justify_content: css.Align
+    justify_items: css.Align
+    justify_self: css.Align
+    order: i32
+    row_gap: css.Len
+    column_gap: css.Len
+    align: base.TextAlign
+}
+
+/// Collapsing margins: the largest positive and the most negative one.
+@derive(Copy, Eq)
+priv struct Margin { pos: f32, neg: f32 }
+
+priv const NO_MARGIN: Margin = Margin { pos: 0.0, neg: 0.0 }
+
+priv fn margin_of(v: f32) -> Margin { if v >= 0.0 { Margin { pos: v, neg: 0.0 } } else { Margin { pos: 0.0, neg: v } } }
+priv fn join(a: Margin, b: Margin) -> Margin { Margin { pos: std.f32.max(a.pos, b.pos), neg: std.f32.min(a.neg, b.neg) } }
+priv fn total(m: Margin) -> f32 { m.pos + m.neg }
+
+/// What a box is laid out in: a border box width, and a height or limits for an `auto` one.
+@derive(Copy, Eq)
+priv struct Space {
+    w: f32
+    /// [[UNKNOWN]] for `auto`.
+    h: f32
+    /// The border box height that percentages in the box refer to, or [[UNKNOWN]].
+    basis: f32
+    min: f32
+    max: f32
+}
+
+priv fn exactly(w: f32, h: f32) -> Space { Space { w, h, basis: h, min: 0.0, max: LIMIT } }
+priv fn by_content(w: f32, min: f32, max: f32) -> Space { Space { w, h: UNKNOWN, basis: UNKNOWN, min, max } }
+
+/// The result: the border box height, and the margins that collapse through its edges.
+@derive(Copy)
+priv struct Outcome { h: f32, top: Margin, bottom: Margin,
+    /// Nothing separates the top and bottom margins.
+    through: bool }
+
+@derive(Copy)
+priv struct Memo { space: Space, outcome: Outcome }
+
+/// Smallest and largest content width.
+@derive(Copy)
+priv struct Range { min: f32, max: f32 }
+
+/// A box. Its position is relative to its parent's border box.
+@derive(Copy)
+priv struct Frame {
+    /// For text, the element it is in.
+    node: u32
+    kind: Kind
+    /// An `inline-block` or `<img>` in text, which gets a line of its own.
+    inline: bool
+    /// Margins inside don't collapse with its own.
+    isolated: bool
+    first: u32
+    next: u32
+    children: u32
+    paragraph: u32
+    p: Props
+    /// Padding and border.
+    pad: css.Edges<f32>
+    widths: Range
+    has_widths: bool
+    /// The content box height of an `auto` one that its flex container stretches, or [[UNKNOWN]].
+    inner_height: f32
+    x: f32
+    y: f32
+    /// The space of the last complete layout, which `x`, `y` and everything inside match.
+    placed: bool
+    space: Space
+    outcome: Outcome
+    next_memo: u32
+    /// Its tracks: explicit ones are `tracks[track_at..]`, columns first.
+    track_at: u32
+    explicit_columns: u32
+    explicit_rows: u32
+    /// Implicit tracks before the explicit ones, and all of them.
+    lead_columns: u32
+    lead_rows: u32
+    columns: u32
+    rows: u32
+    auto_column: css.Track
+    auto_row: css.Track
+    /// The cell of a grid item.
+    column: u32
+    row: u32
+    column_span: u32
+    row_span: u32
+}
+
+/// Everything a layout works on. The `Vec`s after `paragraphs` are stacks shared by nested calls:
+/// each pushes its items and truncates to where it started.
+priv struct Engine {
+    frames: Vec<Frame>
+    memos: Vec<Memo>
+    tracks: Vec<css.Track>
+    paragraphs: Vec<text.Paragraph>
+    items: Vec<Item>
+    lines: Vec<Line>
+    sizes: Vec<Sized>
+    cells: Vec<Cell>
+    /// Steps left. Layout is linear for real cards; this ends the ones made to be slow.
+    work: u64
+}
+
+/// Without NaN and infinities.
+@inline
+priv fn clean(x: f32) -> f32 {
+    if x >= -LIMIT && x <= LIMIT { x } else if x > LIMIT { LIMIT } else if x < -LIMIT { -LIMIT } else { 0.0 }
+}
+@inline
+priv fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+priv fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+/// Between `lo` and `hi`; `lo` if they cross, as CSS wants.
+@inline
+priv fn within(x: f32, lo: f32, hi: f32) -> f32 { larger(smaller(x, hi), lo) }
+/// To the next 1/64, so that text still fits after a round trip through sums.
+priv fn snap_up(x: f32) -> f32 { clean((clean(x) * 64.0).ceil() / 64.0) }
+
+/// The length in `size`, with [[UNKNOWN]] for `auto` and for a percentage of an unknown size.
+@inline
+priv fn length(l: css.Len, size: f32) -> f32 {
+    if l.auto || (l.pct != 0.0 && size < 0.0) { UNKNOWN } else { larger(clean(l.px + l.pct * larger(size, 0.0)), 0.0) }
+}
+/// A margin, inset or padding: 0 for `auto`, and percentages of an unknown size are 0.
+@inline
+priv fn offset(l: css.Len, size: f32) -> f32 { if l.auto { 0.0 } else { clean(l.px + l.pct * larger(size, 0.0)) } }
+
+/// A `width` as a border box, or [[UNKNOWN]].
+priv fn border_size(p: Props, l: css.Len, size: f32, pad: f32) -> f32 {
+    let v = length(l, size)
+    if v < 0.0 { UNKNOWN } else if p.border_box { larger(v, pad) } else { v + pad }
+}
+priv fn border_min(p: Props, l: css.Len, size: f32, pad: f32) -> f32 { larger(border_size(p, l, size, pad), pad) }
+priv fn border_max(p: Props, l: css.Len, size: f32, pad: f32) -> f32 {
+    let v = border_size(p, l, size, pad)
+    if v < 0.0 { LIMIT } else { v }
+}
+
+priv fn across(e: css.Edges<f32>) -> f32 { e.left + e.right }
+priv fn down(e: css.Edges<f32>) -> f32 { e.top + e.bottom }
+
+/// Padding and border in a containing block `size` wide.
+priv fn padding_of(p: Props, size: f32) -> css.Edges<f32> {
+    css.Edges<f32> {
+        top: larger(offset(p.padding.top, size), 0.0) + p.border.top
+        right: larger(offset(p.padding.right, size), 0.0) + p.border.right
+        bottom: larger(offset(p.padding.bottom, size), 0.0) + p.border.bottom
+        left: larger(offset(p.padding.left, size), 0.0) + p.border.left
+    }
+}
+priv fn margins_of(p: Props, size: f32) -> css.Edges<f32> {
+    css.Edges<f32> {
+        top: offset(p.margin.top, size), right: offset(p.margin.right, size)
+        bottom: offset(p.margin.bottom, size), left: offset(p.margin.left, size)
+    }
+}
+
+/// Resolves the padding of `b`, which every other function takes from the frame.
+priv fn set_padding(mut e: Engine, b: u32, size: f32) {
+    let pad = padding_of(e.frames[b].p, size)
+    if pad == e.frames[b].pad { return }
+    e.frames[b].pad = pad
+    e.frames[b].placed = false
+    let at = b.to_u64() * MEMOS
+    for i in at..at + MEMOS { e.memos[i].space.w = UNKNOWN }
+}
+
+/// Border box height for a border box width by the aspect ratio, and back.
+priv fn height_for(p: Props, pad: css.Edges<f32>, w: f32) -> f32 {
+    if p.ratio_border { larger(clean(w / p.ratio), down(pad)) } else { clean(larger(w - across(pad), 0.0) / p.ratio) + down(pad) }
+}
+priv fn width_for(p: Props, pad: css.Edges<f32>, h: f32) -> f32 {
+    if p.ratio_border { larger(clean(h * p.ratio), across(pad)) } else { clean(larger(h - down(pad), 0.0) * p.ratio) + across(pad) }
+}
+
+/// What limits of the height mean for the width of a box with an aspect ratio.
+priv fn width_limits(p: Props, pad: css.Edges<f32>, min: f32, max: f32) -> (f32, f32) {
+    (width_for(p, pad, min), if max < LIMIT { width_for(p, pad, max) } else { LIMIT })
+}
+
+/// An image's border box. `w` and `h` are the given sizes or [[UNKNOWN]].
+priv fn image_size(p: Props, pad: css.Edges<f32>, w: f32, h: f32, min: base.Size, max: base.Size) -> base.Size {
+    if w >= 0.0 {
+        let used = within(w, min.w, max.w)
+        let tall = if h >= 0.0 { h } else if p.ratio > 0.0 { height_for(p, pad, used) } else { p.natural.h + down(pad) }
+        return base.Size { w: used, h: within(tall, min.h, max.h) }
+    }
+    if h >= 0.0 {
+        let used = within(h, min.h, max.h)
+        let wide = if p.ratio > 0.0 { width_for(p, pad, used) } else { p.natural.w + across(pad) }
+        return base.Size { w: within(wide, min.w, max.w), h: used }
+    }
+    if p.ratio <= 0.0 {
+        return base.Size { w: within(p.natural.w + across(pad), min.w, max.w), h: within(p.natural.h + down(pad), min.h, max.h) }
+    }
+    // Limits of the height also limit the width, so that the ratio survives when it can.
+    let (lo, hi) = width_limits(p, pad, min.h, max.h)
+    let wide = within(within(p.natural.w + across(pad), lo, hi), min.w, max.w)
+    base.Size { w: wide, h: within(height_for(p, pad, wide), min.h, max.h) }
+}
+
+/// Min-content and max-content width of the content box. It doesn't depend on the space around, so
+/// it is computed once.
+priv fn widths(mut e: Engine, b: u32) -> Range {
+    if e.frames[b].has_widths { return e.frames[b].widths }
+    if !spend(mut e, b) { return Range { min: 0.0, max: 0.0 } }
+    let r = match e.frames[b].kind {
+        .Text => {
+            let at = e.frames[b].paragraph
+            let min = snap_up(e.paragraphs[at].min_width)
+            Range { min, max: larger(min, snap_up(e.paragraphs[at].max_width)) }
+        }
+        .Image => Range { min: e.frames[b].p.natural.w, max: e.frames[b].p.natural.w }
+        .Flex => flex_widths(mut e, b)
+        .Grid => grid_widths(mut e, b)
+        .Block => {
+            let r = Range { min: 0.0, max: 0.0 }
+            let basis = inner_height(e, b)
+            let c = e.frames[b].first
+            while c != NIL {
+                if e.frames[c].p.position != css.Position.Absolute {
+                    let one = contribution(mut e, c, UNKNOWN, basis)
+                    r = Range { min: larger(r.min, one.min), max: larger(r.max, one.max) }
+                }
+                c = e.frames[c].next
+            }
+            r
+        }
+    }
+    let kept = Range { min: clean(larger(r.min, 0.0)), max: clean(larger(r.max, larger(r.min, 0.0))) }
+    e.frames[b].widths = kept
+    e.frames[b].has_widths = true
+    kept
+}
+
+/// The border box height that `height` gives, or `other`. Percentages are of `block`.
+priv fn known_height(p: Props, pad: css.Edges<f32>, block: f32, other: f32) -> f32 {
+    let h = border_size(p, p.height, block, down(pad))
+    if h < 0.0 { return other }
+    within(h, border_min(p, p.min_height, block, down(pad)), border_max(p, p.max_height, block, down(pad)))
+}
+
+priv fn set_inner_height(mut e: Engine, b: u32, h: f32) {
+    if e.frames[b].inner_height == h { return }
+    e.frames[b].inner_height = h
+    e.frames[b].has_widths = false
+}
+
+/// The content box height that is known without layout, or [[UNKNOWN]].
+priv fn inner_height(e: Engine, b: u32) -> f32 {
+    let p = e.frames[b].p
+    let pad = padding_of(p, UNKNOWN)
+    let h = known_height(p, pad, UNKNOWN, UNKNOWN)
+    if h < 0.0 { e.frames[b].inner_height } else { larger(h - down(pad), 0.0) }
+}
+
+/// The width the aspect ratio gives, but not less than the content's unless it is clipped.
+priv fn width_by_ratio(mut e: Engine, c: u32, pad: css.Edges<f32>, h: f32) -> f32 {
+    let p = e.frames[c].p
+    let w = width_for(p, pad, h)
+    if p.width.auto && p.min_width.auto && !p.clip && !(e.frames[c].kind is .Image) { larger(w, widths(mut e, c).min + across(pad)) } else { w }
+}
+
+/// Width of the border box of `c` for its parent's content width, before `min-width` and `max-width`.
+/// `height` is a known height of an `auto` one, `block` the parent's, if known. Other percentages don't count.
+priv fn wanted_widths(mut e: Engine, c: u32, height: f32, block: f32) -> Range {
+    let p = e.frames[c].p
+    let pad = padding_of(p, UNKNOWN)
+    let image = e.frames[c].kind is .Image
+    // An image sized in percent can shrink to nothing.
+    let elastic = image && ((!p.width.auto && p.width.pct != 0.0) || (!p.max_width.auto && p.max_width.pct != 0.0))
+    let w = border_size(p, p.width, UNKNOWN, across(pad))
+    if w >= 0.0 { return Range { min: if elastic { 0.0 } else { w }, max: w } }
+    let h = known_height(p, pad, block, height)
+    if image {
+        let min = base.Size { w: 0.0, h: border_min(p, p.min_height, UNKNOWN, down(pad)) }
+        let max = base.Size { w: LIMIT, h: border_max(p, p.max_height, UNKNOWN, down(pad)) }
+        let size = image_size(p, pad, UNKNOWN, h, min, max)
+        return Range { min: if elastic { 0.0 } else { size.w }, max: size.w }
+    }
+    if p.ratio > 0.0 && h >= 0.0 {
+        let v = width_by_ratio(mut e, c, pad, h)
+        return Range { min: v, max: v }
+    }
+    let r = widths(mut e, c)
+    if p.ratio <= 0.0 { return Range { min: r.min + across(pad), max: r.max + across(pad) } }
+    let (lo, hi) = width_limits(p, pad, border_min(p, p.min_height, UNKNOWN, down(pad)), border_max(p, p.max_height, UNKNOWN, down(pad)))
+    Range { min: within(r.min + across(pad), lo, hi), max: within(r.max + across(pad), lo, hi) }
+}
+
+/// What `c` adds to its parent's content width, margins included.
+priv fn contribution(mut e: Engine, c: u32, height: f32, block: f32) -> Range {
+    let r = wanted_widths(mut e, c, height, block)
+    let p = e.frames[c].p
+    let pad = across(padding_of(p, UNKNOWN))
+    let lo = border_min(p, p.min_width, UNKNOWN, pad)
+    let hi = border_max(p, p.max_width, UNKNOWN, pad)
+    let m = across(margins_of(p, UNKNOWN))
+    Range { min: within(r.min, lo, hi) + m, max: within(r.max, lo, hi) + m }
+}
+
+/// Sizes `c` in a containing block. An `auto` width is `avail` with `fill`, else as wide as the
+/// content but at most `avail`; an `auto` height is `fill_h` unless that is [[UNKNOWN]].
+priv fn fit(mut e: Engine, c: u32, block: base.Size, avail: f32, fill: bool, fill_h: f32) -> Space {
+    let p = e.frames[c].p
+    let pad = e.frames[c].pad
+    let min = base.Size { w: border_min(p, p.min_width, block.w, across(pad)), h: border_min(p, p.min_height, block.h, down(pad)) }
+    let max = base.Size { w: border_max(p, p.max_width, block.w, across(pad)), h: border_max(p, p.max_height, block.h, down(pad)) }
+    let w = border_size(p, p.width, block.w, across(pad))
+    let h = border_size(p, p.height, block.h, down(pad))
+    if h < 0.0 { h = fill_h }
+    if e.frames[c].kind is .Image {
+        if w < 0.0 && fill { w = larger(avail, 0.0) }
+        let size = image_size(p, pad, w, h, min, max)
+        return exactly(size.w, size.h)
+    }
+    if h >= 0.0 { h = within(h, min.h, max.h) }
+    if w >= 0.0 { w = within(w, min.w, max.w) }
+    else if p.ratio > 0.0 && h >= 0.0 && !(fill && fill_h >= 0.0) {
+        w = within(width_by_ratio(mut e, c, pad, h), min.w, max.w)
+    } else {
+        if fill { w = larger(avail, across(pad)) }
+        else {
+            let r = widths(mut e, c)
+            w = within(avail, r.min + across(pad), r.max + across(pad))
+        }
+        if p.ratio > 0.0 {
+            // The other axis' limits carry over.
+            let (lo, hi) = width_limits(p, pad, min.h, max.h)
+            w = within(w, lo, hi)
+        }
+        w = within(w, min.w, max.w)
+    }
+    if h >= 0.0 { return exactly(w, h) }
+    if p.ratio > 0.0 {
+        // Content that makes the box taller doesn't change what its percentages refer to.
+        let basis = within(height_for(p, pad, w), min.h, max.h)
+        return Space { basis, ..exactly(w, height_by_ratio(mut e, c, w, min.h, max.h)) }
+    }
+    by_content(w, min.h, max.h)
+}
+
+/// The height the aspect ratio gives, but not less than the content's unless it is clipped.
+priv fn height_by_ratio(mut e: Engine, c: u32, w: f32, min: f32, max: f32) -> f32 {
+    let p = e.frames[c].p
+    let h = height_for(p, e.frames[c].pad, w)
+    if p.height.auto && p.min_height.auto && !p.clip && !(e.frames[c].kind is .Image) { h = larger(h, content_height(mut e, c, w, h)) }
+    within(h, min, max)
+}
+
+/// The `auto` border box height at a border box width, whatever the aspect ratio. Percentages refer to
+/// `basis`.
+priv fn content_height(mut e: Engine, c: u32, w: f32, basis: f32) -> f32 {
+    run(mut e, c, Space { basis, ..by_content(w, 0.0, LIMIT) }, false).h
+}
+
+/// Takes the steps to visit `b`; false when none are left.
+priv fn spend(mut e: Engine, b: u32) -> bool {
+    let cost = e.frames[b].children.to_u64() + 1
+    if e.work < cost { e.work = 0; return false }
+    e.work -= cost
+    true
+}
+
+/// Lays out `b`. With `place`, the positions of everything inside it are final when it returns;
+/// without, only the outcome counts.
+priv fn run(mut e: Engine, b: u32, given: Space, place: bool) -> Outcome {
+    let space = given
+    space.w = within(clean(space.w), 0.0, LIMIT)
+    space.h = clean(space.h)
+    if e.frames[b].placed && e.frames[b].space == space { return e.frames[b].outcome }
+    let at = b.to_u64() * MEMOS
+    if !place {
+        for i in at..at + MEMOS {
+            if e.memos[i].space == space { return e.memos[i].outcome }
+        }
+        if space.h >= 0.0 && e.frames[b].isolated { return plain(space.h) }
+    }
+    e.frames[b].placed = false
+    if !spend(mut e, b) { return plain(larger(space.h, 0.0)) }
+    let out = match e.frames[b].kind {
+        .Block => block(mut e, b, space, place)
+        .Flex => plain(flex(mut e, b, space, place))
+        .Grid => plain(grid(mut e, b, space, place))
+        .Text => plain(if space.h >= 0.0 { space.h } else { within(text_height(e, b, space.w), space.min, space.max) })
+        .Image => plain(if space.h >= 0.0 { space.h } else {
+            let p = e.frames[b].p
+            let pad = e.frames[b].pad
+            within(if p.ratio > 0.0 { height_for(p, pad, space.w) } else { p.natural.h + down(pad) }, space.min, space.max)
+        })
+    }
+    out.h = clean(out.h)
+    if place {
+        e.frames[b].placed = true
+        e.frames[b].space = space
+        e.frames[b].outcome = out
+    } else {
+        let slot = e.frames[b].next_memo
+        e.memos[at + slot.to_u64()] = Memo { space, outcome: out }
+        e.frames[b].next_memo = (slot + 1) % 4
+    }
+    out
+}
+
+priv fn plain(h: f32) -> Outcome { Outcome { h, top: NO_MARGIN, bottom: NO_MARGIN, through: false } }
+
+priv fn text_height(e: Engine, b: u32, w: f32) -> f32 {
+    larger(clean(e.paragraphs[e.frames[b].paragraph].measure(w).h), 0.0)
+}
+
+/// Offset of the first of `n` things and the space added between them, for `free` space. `reversed` is
+/// for an axis that runs up or left.
+priv fn spread(align: css.Align, free: f32, n: u64, reversed: bool) -> (f32, f32) {
+    let count = n.to_f32()
+    match align {
+        // What doesn't fit overflows down and right, whatever the direction.
+        .SpaceAround | .SpaceEvenly if free < 0.0 && reversed => (free, 0.0)
+        .End => (free, 0.0)
+        .Center => (free / 2.0, 0.0)
+        .SpaceBetween if free > 0.0 && n > 1 => (0.0, free / (count - 1.0))
+        .SpaceAround if free > 0.0 && n > 0 => (free / count / 2.0, free / count)
+        .SpaceEvenly if free > 0.0 => (free / (count + 1.0), free / (count + 1.0))
+        _ => (0.0, 0.0)
+    }
+}
+
+/// Where something goes in `free` space along one axis; `auto` margins come first.
+priv fn nudge(align: css.Align, free: f32, auto_start: bool, auto_end: bool) -> f32 {
+    if auto_start || auto_end {
+        if free <= 0.0 || !auto_start { 0.0 } else if auto_end { free / 2.0 } else { free }
+    } else {
+        match align { .Center => free / 2.0, .End => free, _ => 0.0 }
+    }
+}
+
+/// Distance of the first baseline from the top of a placed box, or a negative number if it has none.
+priv fn baseline(e: Engine, b: u32) -> f32 {
+    match e.frames[b].kind {
+        .Text => e.paragraphs[e.frames[b].paragraph].lines(e.frames[b].space.w).baseline
+        .Image => UNKNOWN
+        _ => {
+            let p = e.frames[b].p
+            let flexible = e.frames[b].kind is .Flex
+            let aligned = flexible && !vertical(p) && p.wrap is .NoWrap
+            // Reversed, the last item is where the container starts.
+            let reverse = flexible && p.direction is .RowReverse | .ColumnReverse
+            let first = UNKNOWN
+            let found = false
+            let c = e.frames[b].first
+            while c != NIL {
+                let q = e.frames[c].p
+                if q.position != css.Position.Absolute {
+                    let shared = aligned && own_align(q, p) == css.Align.Baseline
+                    if shared || (!found && (first < 0.0 || reverse)) {
+                        let v = baseline(e, c)
+                        if v < 0.0 && !(e.frames[b].kind is .Block) { v = e.frames[c].outcome.h }
+                        if v >= 0.0 { first = larger(e.frames[c].y + v, 0.0) }
+                        found = found || shared
+                    }
+                    if first >= 0.0 && !reverse && (!aligned || shared) { break }
+                }
+                c = e.frames[c].next
+            }
+            if p.clip { first = smaller(first, e.frames[b].outcome.h) }
+            first
+        }
+    }
+}
+
+priv fn vertical(p: Props) -> bool { p.direction is .Column | .ColumnReverse }
+
+/// `align-self`, with `auto` and `normal` resolved.
+priv fn own_align(p: Props, parent: Props) -> css.Align {
+    let a = if p.align_self is .Auto { parent.align_items } else { p.align_self }
+    if a is .Auto | .Normal { css.Align.Stretch } else { a }
+}
+
+/// `justify-self` and `align-self` in a grid (the first also in blocks). `.Normal` stays, as it isn't quite `stretch`.
+priv fn own_justify(p: Props, parent: Props) -> css.Align { known_align(if p.justify_self is .Auto { parent.justify_items } else { p.justify_self }) }
+priv fn own_block_align(p: Props, parent: Props) -> css.Align { known_align(if p.align_self is .Auto { parent.align_items } else { p.align_self }) }
+priv fn known_align(a: css.Align) -> css.Align { if a is .Auto { css.Align.Normal } else { a } }

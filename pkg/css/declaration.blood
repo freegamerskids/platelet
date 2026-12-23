@@ -1,0 +1,731 @@
+/// Turns the value of a declaration into longhand values.
+namespace css
+
+@derive(Copy, Eq, Show)
+priv enum Line { Auto, At(i32), Span(u32) }
+
+/// `-webkit-box` is a flexible box, or a clamped block if its orient is vertical.
+@derive(Copy, Eq, Show)
+priv enum Box { Plain(Display), Webkit }
+
+/// A valid value, computed as far as it can be without an element. A value that depends on the
+/// element's [[Context]], or is a list, is kept as tokens and read again.
+@derive(Copy, Eq, Show)
+priv enum Value {
+    Inherit, Initial,
+    /// Contains `var()`: an index in [[Declarations.raws]].
+    Pending(u32)
+    Length(Len)
+    /// The index of the token a length or color starts at.
+    LengthAt(u32), ColorAt(u32)
+    List(Span)
+    Color(base.Color), CurrentColor
+    /// Of a line height: a factor of the font size.
+    Number(f32)
+    Integer(i32)
+    /// `bolder` and `lighter`.
+    Heavier, Lighter
+    Flag(bool)
+    Display(Box), Position(Position), Direction(Direction), Wrap(Wrap), Align(Align), Fit(Fit), Line(Line)
+    Transform(base.TextTransform), TextAlign(base.TextAlign), WhiteSpace(base.WhiteSpace), Break(base.WordBreak)
+    Decoration(Decoration)
+}
+
+@derive(Copy)
+priv struct Declaration { prop: Prop, important: bool, value: Value }
+
+/// `name` is the [[name_hash]] of the part after `--`.
+@derive(Copy)
+priv struct Custom { name: u64, important: bool, span: Span, has_var: bool }
+
+@derive(Copy)
+priv struct Raw { target: Target, span: Span }
+
+/// What the declarations of any number of rules set.
+pub struct Declarations { list: Vec<Declaration>, customs: Vec<Custom>, raws: Vec<Raw> }
+
+/// No declarations.
+pub fn Declarations.new() -> Declarations { Declarations { list: [], customs: [], raws: [] } }
+
+/// Forgets them, and keeps the memory.
+pub fn Declarations.clear(mut d: Declarations) {
+    d.list.clear()
+    d.customs.clear()
+    d.raws.clear()
+}
+
+priv const ANY_LENGTH: Range = Range { percent: true, negative: true }
+priv const SIZE: Range = Range { percent: true, negative: false }
+
+/// Reads the whole value of `target` and appends what it sets. On failure `out` is unchanged.
+pub fn Parser.declaration(mut p: Parser, target: Target, important: bool, mut out: Vec<Declaration>) fails { Bad } {
+    let before = out.len()
+    let read = try p.values(target, important, mut out)
+    if read is .Err(_) || !p.done() {
+        out.truncate(before)
+        fail Bad {}
+    }
+}
+
+priv fn Parser.values(mut p: Parser, target: Target, important: bool, mut out: Vec<Declaration>) fails { Bad } {
+    if p.wide_keyword() is .Some(word) {
+        for prop in longhands(target) {
+            let value: Value = match word {
+                .Unset => if is_inherited(prop) { .Inherit } else { .Initial },
+                .Inherit => .Inherit,
+                .Initial => .Initial,
+            }
+            out.push(Declaration { prop, important, value })
+        }
+        return
+    }
+    match target {
+        .One(prop) => out.push(Declaration { prop, important, value: p.longhand(prop)? }),
+        .Sides(prop) => {
+            let values: [Value; 4] = [.Initial, .Initial, .Initial, .Initial]
+            let count: u64 = 0
+            while !p.done() {
+                if count == 4 { fail Bad {} }
+                values[count] = p.longhand(prop)?
+                count += 1
+            }
+            if count == 0 { fail Bad {} }
+            if count < 2 { values[1] = values[0] }
+            if count < 3 { values[2] = values[0] }
+            if count < 4 { values[3] = values[1] }
+            for side in SIDES { out.push(Declaration { prop: on_side(prop, side), important, value: values[side_index(side)] }) }
+        }
+        .Pair(first, second) => {
+            let start = p.at
+            out.push(Declaration { prop: first, important, value: p.longhand(first)? })
+            if p.done() { p.at = start }
+            out.push(Declaration { prop: second, important, value: p.longhand(second)? })
+        }
+        .Lines(first, second) => {
+            out.push(Declaration { prop: first, important, value: .Line(p.line()?) })
+            let end: Line = if p.take_delim('/') { p.line()? } else { .Auto }
+            out.push(Declaration { prop: second, important, value: .Line(end) })
+        }
+        .GridArea => {
+            let more = true
+            for prop in GRID_AREA {
+                let line: Line = if more { p.line()? } else { .Auto }
+                out.push(Declaration { prop, important, value: .Line(line) })
+                more = more && p.take_delim('/')
+            }
+            if more { fail Bad {} }
+        }
+        .GridTemplate => {
+            if p.word("none") {
+                out.push(Declaration { prop: .Rows, important, value: .Initial })
+                out.push(Declaration { prop: .Columns, important, value: .Initial })
+                return
+            }
+            let end = p.end
+            let from = p.at
+            let slash = from
+            while slash < end && !(p.tokens[slash].kind == TokenKind.Delim && p.tokens[slash].ch == '/') { slash += 1 }
+            if slash == end { fail Bad {} }
+            p.end = slash
+            out.push(Declaration { prop: .Rows, important, value: p.longhand(.Rows)? })
+            p.at = slash + 1
+            p.end = end
+            out.push(Declaration { prop: .Columns, important, value: p.longhand(.Columns)? })
+        }
+        .Border => {
+            let (width, style, color) = p.border()?
+            for side in SIDES { push_border_values(mut out, side, important, width, style, color) }
+        }
+        .BorderSide(side) => {
+            let (width, style, color) = p.border()?
+            push_border_values(mut out, side, important, width, style, color)
+        }
+        .Flex => {
+            let (grow, shrink, basis) = p.flex()?
+            out.push(Declaration { prop: .Grow, important, value: .Number(grow) })
+            out.push(Declaration { prop: .Shrink, important, value: .Number(shrink) })
+            out.push(Declaration { prop: .Basis, important, value: basis })
+        }
+        .FlexFlow => {
+            let direction: Option<Value> = .None
+            let wrap: Option<Value> = .None
+            while !p.done() {
+                if direction is .None && p.direction() is .Some(d) {
+                    direction = .Some(.Direction(d))
+                } else if wrap is .None && p.wrapping() is .Some(w) {
+                    wrap = .Some(.Wrap(w))
+                } else {
+                    fail Bad {}
+                }
+            }
+            if direction is .None && wrap is .None { fail Bad {} }
+            out.push(Declaration { prop: .Direction, important, value: direction ?? .Initial })
+            out.push(Declaration { prop: .Wrap, important, value: wrap ?? .Initial })
+        }
+        .Font => p.font(important, mut out)?,
+        .Background => {
+            let from = p.at
+            let gradients: Vec<Gradient> = []
+            let color = p.background(true, mut gradients)?
+            out.push(Declaration { prop: .BackgroundColor, important, value: color })
+            let image: Value = if gradients.len() == 0 { .Initial } else { .List(Span { from: from.to_u32(), to: p.end.to_u32() }) }
+            out.push(Declaration { prop: .BackgroundImage, important, value: image })
+        }
+        .Placement => loop {
+            p.placement()?
+            if !p.take(.Comma) { break }
+        },
+        .BackgroundSize => loop {
+            p.background_size()?
+            if !p.take(.Comma) { break }
+        },
+        .AutoFlow => if !p.word("row") { fail Bad {} },
+    }
+}
+
+@derive(Copy)
+priv enum Wide { Inherit, Initial, Unset }
+
+/// A CSS-wide keyword that is the whole value.
+priv fn Parser.wide_keyword(mut p: Parser) -> Option<Wide> {
+    let start = p.at
+    let word: Option<Wide> = if p.word("inherit") {
+        .Some(.Inherit)
+    } else if p.word("initial") {
+        .Some(.Initial)
+    } else if p.word("unset") {
+        .Some(.Unset)
+    } else {
+        .None
+    }
+    if word is .Some(_) && p.done() { return word }
+    p.at = start
+    .None
+}
+
+priv fn push_border_values(mut out: Vec<Declaration>, side: Side, important: bool, width: Value, style: Value, color: Value) {
+    out.push(Declaration { prop: .BorderWidth(side), important, value: width })
+    out.push(Declaration { prop: .BorderStyle(side), important, value: style })
+    out.push(Declaration { prop: .BorderColor(side), important, value: color })
+}
+
+priv fn Parser.length_value(mut p: Parser, range: Range) -> Value fails { Bad } {
+    p.skip()
+    let at = p.at.to_u32()
+    let before = p.relative
+    p.relative = false
+    let len = p.length(range)?
+    let value: Value = if p.relative { .LengthAt(at) } else { .Length(len) }
+    p.relative = p.relative || before
+    value
+}
+
+priv fn Parser.color_value(mut p: Parser) -> Value fails { Bad } {
+    if p.word("currentcolor") { return .CurrentColor }
+    p.skip()
+    let at = p.at.to_u32()
+    let before = p.relative
+    p.relative = false
+    let color = p.color()?
+    let value: Value = if p.relative { .ColorAt(at) } else { .Color(color.quantize()) }
+    p.relative = p.relative || before
+    value
+}
+
+/// The list from here to the end, which the caller has read once to see that it is valid.
+priv fn Parser.list_from(p: Parser, from: u64) -> Value { .List(Span { from: from.to_u32(), to: p.end.to_u32() }) }
+
+priv fn px(v: f32) -> Value { .Length(Len { auto: false, px: v, pct: 0.0 }) }
+
+priv fn Parser.border_width(mut p: Parser) -> Value fails { Bad } {
+    if p.word("thin") { return px(1.0) }
+    if p.word("medium") { return px(3.0) }
+    if p.word("thick") { return px(5.0) }
+    p.length_value(Range { percent: false, negative: false })?
+}
+
+/// Whether a border is drawn; every visible style is drawn solid.
+priv fn Parser.border_style(mut p: Parser) -> Option<bool> {
+    if p.word("none") || p.word("hidden") { return .Some(false) }
+    if p.word("solid") || p.word("dashed") || p.word("dotted") || p.word("double") || p.word("groove") || p.word("ridge") ||
+        p.word("inset") || p.word("outset") {
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn Parser.border(mut p: Parser) -> (Value, Value, Value) fails { Bad } {
+    let width: Option<Value> = .None
+    let style: Option<Value> = .None
+    let color: Option<Value> = .None
+    if p.done() { fail Bad {} }
+    while !p.done() {
+        let start = p.at
+        if style is .None && p.border_style() is .Some(drawn) {
+            style = .Some(.Flag(drawn))
+            continue
+        }
+        if width is .None {
+            if (try p.border_width()) is .Ok(w) {
+                width = .Some(w)
+                continue
+            }
+            p.at = start
+        }
+        if color is .Some(_) { fail Bad {} }
+        color = .Some(p.color_value()?)
+    }
+    (width ?? px(3.0), style ?? .Flag(false), color ?? .CurrentColor)
+}
+
+priv fn Parser.flex(mut p: Parser) -> (f32, f32, Value) fails { Bad } {
+    if p.word("none") { return (0.0, 0.0, .Length(AUTO)) }
+    let grow: Option<f32> = .None
+    let shrink: Option<f32> = .None
+    let basis: Option<Value> = .None
+    if p.done() { fail Bad {} }
+    while !p.done() {
+        let start = p.at
+        if grow is .None {
+            if (try p.positive()) is .Ok(g) {
+                grow = .Some(g)
+                let next = p.at
+                if (try p.positive()) is .Ok(s) { shrink = .Some(s) } else { p.at = next }
+                continue
+            }
+            p.at = start
+        }
+        if basis is .Some(_) { fail Bad {} }
+        basis = .Some(p.longhand(.Basis)?)
+    }
+    // Leaving the basis out means 0, unlike `flex-basis` itself.
+    (grow ?? 1.0, shrink ?? 1.0, basis ?? .Length(ZERO))
+}
+
+priv fn Parser.direction(mut p: Parser) -> Option<Direction> {
+    if p.word("row") { return .Some(.Row) }
+    if p.word("row-reverse") { return .Some(.RowReverse) }
+    if p.word("column") { return .Some(.Column) }
+    if p.word("column-reverse") { return .Some(.ColumnReverse) }
+    .None
+}
+
+priv fn Parser.wrapping(mut p: Parser) -> Option<Wrap> {
+    if p.word("nowrap") { return .Some(.NoWrap) }
+    if p.word("wrap") { return .Some(.Wrap) }
+    if p.word("wrap-reverse") { return .Some(.WrapReverse) }
+    .None
+}
+
+priv fn Parser.font_weight(mut p: Parser) -> Value fails { Bad } {
+    if p.word("normal") { return .Number(400.0) }
+    if p.word("bold") { return .Number(700.0) }
+    if p.word("bolder") { return .Heavier }
+    if p.word("lighter") { return .Lighter }
+    let v = p.number()?
+    if v < 1.0 || v > 1000.0 { fail Bad {} }
+    .Number(v)
+}
+
+/// Whether the style is slanted.
+priv fn Parser.font_style(mut p: Parser) -> Option<bool> {
+    if p.word("normal") { return .Some(false) }
+    if p.word("italic") { return .Some(true) }
+    if p.word("oblique") {
+        let start = p.at
+        if (try p.angle()) is .Err(_) { p.at = start }
+        return .Some(true)
+    }
+    .None
+}
+
+priv const FONT_SIZES: [(str, f32); 8] = [
+    ("xx-small", 9.0), ("x-small", 10.0), ("small", 13.0), ("medium", 16.0), ("large", 18.0), ("x-large", 24.0),
+    ("xx-large", 32.0), ("xxx-large", 48.0),
+]
+
+priv fn Parser.font_size(mut p: Parser) -> Value fails { Bad } {
+    for i in 0..FONT_SIZES.len() {
+        if p.word(FONT_SIZES[i].0) { return px(FONT_SIZES[i].1) }
+    }
+    if p.word("smaller") { return .Length(Len { auto: false, px: 0.0, pct: 0.8333333 }) }
+    if p.word("larger") { return .Length(Len { auto: false, px: 0.0, pct: 1.2 }) }
+    p.length_value(SIZE)?
+}
+
+priv fn Parser.line_height(mut p: Parser) -> Value fails { Bad } {
+    if p.word("normal") { return .Length(AUTO) }
+    let start = p.at
+    if (try p.positive()) is .Ok(factor) { return .Number(factor) }
+    p.at = start
+    p.length_value(SIZE)?
+}
+
+/// Widths of a face, which [[base.TextStyle]] can't select.
+priv const FONT_STRETCHES: [str; 8] = [
+    "condensed", "expanded", "semi-condensed", "semi-expanded", "extra-condensed", "extra-expanded", "ultra-condensed", "ultra-expanded",
+]
+
+priv fn Parser.font(mut p: Parser, important: bool, mut out: Vec<Declaration>) fails { Bad } {
+    let slanted = false
+    let weight: Value = .Number(400.0)
+    loop {
+        if p.word("normal") { continue }
+        if p.font_style() is .Some(s) {
+            slanted = s
+            continue
+        }
+        let stretched = p.word("small-caps")
+        for i in 0..FONT_STRETCHES.len() {
+            if p.word(FONT_STRETCHES[i]) { stretched = true }
+        }
+        if stretched {
+            p.partial = true
+            continue
+        }
+        let start = p.at
+        // A unitless number is a weight, since a size needs its unit.
+        if (try p.font_weight()) is .Ok(w) {
+            weight = w
+            continue
+        }
+        p.at = start
+        break
+    }
+    let size = p.font_size()?
+    let line: Value = if p.take_delim('/') { p.line_height()? } else { .Length(AUTO) }
+    let families = p.longhand(.FontFamily)?
+    out.push(Declaration { prop: .FontStyle, important, value: .Flag(slanted) })
+    out.push(Declaration { prop: .FontWeight, important, value: weight })
+    out.push(Declaration { prop: .FontSize, important, value: size })
+    out.push(Declaration { prop: .LineHeight, important, value: line })
+    out.push(Declaration { prop: .FontFamily, important, value: families })
+}
+
+/// Reads `background` layers, or only their images, and returns the color.
+pub fn Parser.background(mut p: Parser, shorthand: bool, mut out: Vec<Gradient>) -> Value fails { Bad } {
+    let color: Option<Value> = .None
+    loop {
+        let imaged = false
+        let empty = true
+        while !p.done() && !p.is_next(.Comma) {
+            let start = p.at
+            empty = false
+            if !imaged {
+                if (try p.image()) is .Ok(image) {
+                    if image is .Some(gradient) { out.push(gradient.clone()) }
+                    imaged = true
+                    continue
+                }
+                p.at = start
+            }
+            if !shorthand { fail Bad {} }
+            if color is .None {
+                if (try p.color_value()) is .Ok(c) {
+                    color = .Some(c)
+                    continue
+                }
+                p.at = start
+            }
+            if p.take_delim('/') { p.background_size()? } else { p.placement_part()? }
+        }
+        if empty { fail Bad {} }
+        if !p.take(.Comma) { break }
+        // Only the last layer may have a color.
+        if color is .Some(_) { fail Bad {} }
+    }
+    color ?? .Initial
+}
+
+/// Repetition, position, box and attachment of a background: none of them moves a gradient that
+/// fills the box.
+priv const PLACEMENTS: [str; 17] = [
+    "repeat", "no-repeat", "repeat-x", "repeat-y", "space", "round", "scroll", "local", "fixed", "border-box", "padding-box",
+    "center", "left", "right", "top", "bottom", "auto",
+]
+
+priv fn Parser.placement_part(mut p: Parser) fails { Bad } {
+    for i in 0..PLACEMENTS.len() {
+        if p.word(PLACEMENTS[i]) { return }
+    }
+    let _ = p.length(ANY_LENGTH)?
+}
+
+priv fn Parser.placement(mut p: Parser) fails { Bad } {
+    p.placement_part()?
+    while !p.done() && !p.is_next(.Comma) { p.placement_part()? }
+}
+
+/// Only sizes with which a gradient fills the box.
+priv fn Parser.background_size(mut p: Parser) fails { Bad } {
+    if p.word("cover") || p.word("contain") { return }
+    for i in 0..2u32 {
+        if p.word("auto") { continue }
+        if !p.is_next(.Percent) {
+            if i == 0 { fail Bad {} }
+            return
+        }
+        if p.length(SIZE)?.pct != 1.0 { fail Bad {} }
+    }
+}
+
+/// Keeps placements inside what a layout can number.
+priv const MAX_LINE: i32 = 1000
+
+/// One grid line: `auto`, a number, or `span n`. Named lines aren't supported.
+priv fn Parser.line(mut p: Parser) -> Line fails { Bad } {
+    if p.word("auto") { return .Auto }
+    let spans = p.word("span")
+    let n = p.integer()?
+    if spans || p.word("span") {
+        if n < 1 { fail Bad {} }
+        return .Span(std.num.min<i32>(n, MAX_LINE).to_u32())
+    }
+    if n == 0 { fail Bad {} }
+    .At(std.num.max<i32>(std.num.min<i32>(n, MAX_LINE), -MAX_LINE))
+}
+
+/// Which keywords an alignment property takes.
+priv fn Parser.alignment(mut p: Parser, prop: Prop) -> Align fails { Bad } {
+    let is_self = prop is .AlignSelf | .JustifySelf
+    let is_content = prop is .AlignContent | .JustifyContent
+    let is_justify = prop is .JustifyContent | .JustifyItems | .JustifySelf
+    if p.word("normal") { return .Normal }
+    if p.word("stretch") { return .Stretch }
+    if is_self && p.word("auto") { return .Auto }
+    if prop == Prop.JustifyItems && p.word("legacy") { return .Normal }
+    if p.word("baseline") {
+        // On its own, `place-content: baseline` means `start` for the inline axis.
+        return if prop == Prop.JustifyContent { .Start } else { .Baseline }
+    }
+    if p.word("first") {
+        if !p.word("baseline") || prop == Prop.JustifyContent { fail Bad {} }
+        return .Baseline
+    }
+    if is_content {
+        if p.word("space-between") { return .SpaceBetween }
+        if p.word("space-around") { return .SpaceAround }
+        if p.word("space-evenly") { return .SpaceEvenly }
+    }
+    if !p.word("safe") { let _ = p.word("unsafe") }
+    if p.word("center") { return .Center }
+    if p.word("start") || p.word("flex-start") { return .Start }
+    if p.word("end") || p.word("flex-end") { return .End }
+    if !is_content && p.word("self-start") { return .Start }
+    if !is_content && p.word("self-end") { return .End }
+    if is_justify && p.word("left") { return .Start }
+    if is_justify && p.word("right") { return .End }
+    fail Bad {}
+}
+
+priv fn Parser.display(mut p: Parser) -> Box fails { Bad } {
+    if p.word("none") { return .Plain(.None) }
+    if p.word("block") || p.word("flow-root") || p.word("list-item") { return .Plain(.Block) }
+    if p.word("flex") || p.word("inline-flex") { return .Plain(.Flex) }
+    if p.word("grid") || p.word("inline-grid") { return .Plain(.Grid) }
+    if p.word("inline") { return .Plain(.Inline) }
+    if p.word("inline-block") { return .Plain(.InlineBlock) }
+    if p.word("-webkit-box") || p.word("-webkit-inline-box") { return .Webkit }
+    fail Bad {}
+}
+
+priv fn Parser.decoration(mut p: Parser) -> Decoration fails { Bad } {
+    if p.word("none") { return .None }
+    let found: Option<Decoration> = .None
+    if p.done() { fail Bad {} }
+    while !p.done() {
+        let line: Option<Decoration> = if p.word("underline") { .Some(.Underline) } else if p.word("line-through") { .Some(.LineThrough) } else { .None }
+        if line is .Some(_) {
+            // Only one line can be drawn: the first.
+            if found is .Some(_) { p.partial = true } else { found = line }
+            continue
+        }
+        if p.word("solid") || p.word("auto") || p.word("currentcolor") { continue }
+        // Another line, a style, a thickness or a color.
+        let start = p.at
+        let known = p.word("overline") || p.word("wavy") || p.word("dotted") || p.word("dashed") || p.word("double") || p.word("from-font")
+        if !known && (try p.length(ANY_LENGTH)) is .Err(_) {
+            p.at = start
+            let _ = p.color()?
+        }
+        p.partial = true
+    }
+    found ?? fail Bad {}
+}
+
+/// `auto` and `none` where they are the same to [[Style]], or a size.
+priv fn Parser.size(mut p: Parser, none: str) -> Value fails { Bad } {
+    if p.word(none) { return .Length(AUTO) }
+    p.length_value(SIZE)?
+}
+
+priv fn Parser.longhand(mut p: Parser, prop: Prop) -> Value fails { Bad } {
+    match prop {
+        .Display => .Display(p.display()?),
+        .Position => {
+            if p.word("static") { return .Position(.Static) }
+            if p.word("relative") { return .Position(.Relative) }
+            // Nothing scrolls, so `fixed` only differs in its containing block.
+            if p.word("absolute") || p.word("fixed") { return .Position(.Absolute) }
+            fail Bad {}
+        }
+        .Inset(_) => if p.word("auto") { .Length(AUTO) } else { p.length_value(ANY_LENGTH)? },
+        .Margin(_) => if p.word("auto") { .Length(AUTO) } else { p.length_value(ANY_LENGTH)? },
+        .Padding(_) => p.length_value(SIZE)?,
+        .Radius(_) => p.length_value(SIZE)?,
+        .Width => p.size("auto")?,
+        .Height => p.size("auto")?,
+        .MinWidth => p.size("auto")?,
+        .MinHeight => p.size("auto")?,
+        .MaxWidth => p.size("none")?,
+        .MaxHeight => p.size("none")?,
+        .Basis => if p.word("content") { .Length(AUTO) } else { p.size("auto")? },
+        .AspectRatio => {
+            let automatic = p.word("auto")
+            if automatic && p.done() { return .Number(0.0) }
+            let w = p.positive()?
+            let h = if p.take_delim('/') { p.positive()? } else { 1.0 }
+            if !automatic { let _ = p.word("auto") }
+            .Number(if w > 0.0 && h > 0.0 { bounded((w / h).to_f64(), MAX_LENGTH) } else { 0.0 })
+        }
+        .BoxSizing => {
+            if p.word("border-box") { return .Flag(true) }
+            if p.word("content-box") { return .Flag(false) }
+            fail Bad {}
+        }
+        .BorderWidth(_) => p.border_width()?,
+        .BorderStyle(_) => .Flag(p.border_style() ?? fail Bad {}),
+        .BorderColor(_) => p.color_value()?,
+        .OverflowX => p.overflow()?,
+        .OverflowY => p.overflow()?,
+        .Direction => .Direction(p.direction() ?? fail Bad {}),
+        .Wrap => .Wrap(p.wrapping() ?? fail Bad {}),
+        .Grow => .Number(p.positive()?),
+        .Shrink => .Number(p.positive()?),
+        .AlignItems => .Align(p.alignment(prop)?),
+        .AlignSelf => .Align(p.alignment(prop)?),
+        .AlignContent => .Align(p.alignment(prop)?),
+        .JustifyContent => .Align(p.alignment(prop)?),
+        .JustifyItems => .Align(p.alignment(prop)?),
+        .JustifySelf => .Align(p.alignment(prop)?),
+        .Order => .Integer(p.integer()?),
+        .RowGap => if p.word("normal") { .Length(ZERO) } else { p.length_value(SIZE)? },
+        .ColumnGap => if p.word("normal") { .Length(ZERO) } else { p.length_value(SIZE)? },
+        .Columns => {
+            let from = p.at
+            let _ = p.tracks()?
+            p.list_from(from)
+        }
+        .Rows => {
+            let from = p.at
+            let _ = p.tracks()?
+            p.list_from(from)
+        }
+        .AutoColumns => p.auto_track()?,
+        .AutoRows => p.auto_track()?,
+        .ColumnStart => .Line(p.line()?),
+        .ColumnEnd => .Line(p.line()?),
+        .RowStart => .Line(p.line()?),
+        .RowEnd => .Line(p.line()?),
+        .FontFamily => {
+            let from = p.at
+            let _ = p.families()?
+            p.list_from(from)
+        }
+        .FontSize => p.font_size()?,
+        .FontWeight => p.font_weight()?,
+        .FontStyle => .Flag(p.font_style() ?? fail Bad {}),
+        .LetterSpacing => if p.word("normal") { .Length(ZERO) } else { p.length_value(Range { percent: false, negative: true })? },
+        .LineHeight => p.line_height()?,
+        .TextTransform => {
+            if p.word("none") { return .Transform(.None) }
+            if p.word("uppercase") { return .Transform(.Uppercase) }
+            if p.word("lowercase") { return .Transform(.Lowercase) }
+            if p.word("capitalize") { return .Transform(.Capitalize) }
+            fail Bad {}
+        }
+        .Color => p.color_value()?,
+        .TextAlign => {
+            if p.word("start") { return .TextAlign(.Start) }
+            if p.word("end") { return .TextAlign(.End) }
+            if p.word("left") { return .TextAlign(.Left) }
+            if p.word("right") { return .TextAlign(.Right) }
+            if p.word("center") { return .TextAlign(.Center) }
+            fail Bad {}
+        }
+        .WhiteSpace => {
+            if p.word("normal") { return .WhiteSpace(.Normal) }
+            if p.word("nowrap") { return .WhiteSpace(.NoWrap) }
+            if p.word("pre") { return .WhiteSpace(.Pre) }
+            if p.word("pre-wrap") || p.word("break-spaces") { return .WhiteSpace(.PreWrap) }
+            if p.word("pre-line") { return .WhiteSpace(.PreLine) }
+            fail Bad {}
+        }
+        .WordBreak => {
+            if p.word("normal") { return .Break(.Normal) }
+            if p.word("break-all") { return .Break(.All) }
+            if p.word("break-word") { return .Break(.Anywhere) }
+            fail Bad {}
+        }
+        .OverflowWrap => {
+            if p.word("normal") { return .Flag(false) }
+            if p.word("anywhere") || p.word("break-word") { return .Flag(true) }
+            fail Bad {}
+        }
+        .TextOverflow => {
+            if p.word("clip") { return .Flag(false) }
+            if p.word("ellipsis") { return .Flag(true) }
+            fail Bad {}
+        }
+        .LineClamp => {
+            if p.word("none") { return .Integer(0) }
+            let n = p.integer()?
+            if n < 1 { fail Bad {} }
+            .Integer(n)
+        }
+        .BoxOrient => {
+            if p.word("vertical") || p.word("block-axis") { return .Flag(true) }
+            if p.word("horizontal") || p.word("inline-axis") { return .Flag(false) }
+            fail Bad {}
+        }
+        .Decoration => .Decoration(p.decoration()?),
+        .BackgroundColor => p.color_value()?,
+        .BackgroundImage => {
+            let from = p.at
+            let gradients: Vec<Gradient> = []
+            let _ = p.background(false, mut gradients)?
+            p.list_from(from)
+        }
+        .BoxShadow => {
+            let from = p.at
+            let _ = p.shadows()?
+            p.list_from(from)
+        }
+        .Opacity => {
+            let q = p.quantity()?
+            if q.kind == QuantityKind.Angle || (q.kind == QuantityKind.Length && q.has_value) { fail Bad {} }
+            .Number(unit(if q.has_share { q.share } else { q.value }).to_f32())
+        }
+        .ObjectFit => {
+            if p.word("fill") { return .Fit(.Fill) }
+            if p.word("contain") { return .Fit(.Contain) }
+            if p.word("cover") { return .Fit(.Cover) }
+            if p.word("none") { return .Fit(.None) }
+            if p.word("scale-down") { return .Fit(.ScaleDown) }
+            fail Bad {}
+        }
+    }
+}
+
+priv fn Parser.auto_track(mut p: Parser) -> Value fails { Bad } {
+    let from = p.at
+    let _ = p.track()?
+    p.list_from(from)
+}
+
+/// Whether the overflow is cut off.
+priv fn Parser.overflow(mut p: Parser) -> Value fails { Bad } {
+    if p.word("visible") { return .Flag(false) }
+    if p.word("hidden") || p.word("clip") || p.word("auto") || p.word("scroll") { return .Flag(true) }
+    fail Bad {}
+}

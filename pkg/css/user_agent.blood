@@ -1,0 +1,33 @@
+/// What browsers style elements with before any stylesheet.
+namespace css
+
+/// From the HTML standard's rendering section, with Chrome's choices where they differ. A tree
+/// doesn't say whether an `<a>` has an `href`, so every one is a link.
+priv const USER_AGENT: str = "
+address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure, footer, form,
+h1, h2, h3, h4, h5, h6, header, hgroup, hr, html, legend, li, main, menu, nav, ol, p, pre, search, section, summary, ul { display: block }
+base, head, link, meta, noscript, script, style, template, title { display: none }
+p, dl, ul, ol, menu, dir, pre { margin: 1em 0 }
+blockquote, figure { margin: 1em 40px }
+dd { margin-left: 40px }
+ul, ol, menu, dir { padding-left: 40px }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) { margin-top: 0; margin-bottom: 0 }
+h1 { margin: .67em 0; font-size: 2em }
+h2 { margin: .83em 0; font-size: 1.5em }
+h3 { margin: 1em 0; font-size: 1.17em }
+h4 { margin: 1.33em 0 }
+h5 { margin: 1.67em 0; font-size: .83em }
+h6 { margin: 2.33em 0; font-size: .67em }
+h1, h2, h3, h4, h5, h6, b, strong { font-weight: bold }
+i, em, cite, var, dfn, address { font-style: italic }
+small, sub, sup { font-size: smaller }
+big { font-size: larger }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+a { color: #0000ee; text-decoration: underline }
+mark { background: yellow; color: black }
+code, kbd, samp, tt, pre { font-family: monospace }
+pre { white-space: pre }
+nobr { white-space: nowrap }
+hr { margin: .5em auto; border: 1px inset; color: gray; overflow: hidden }
+"

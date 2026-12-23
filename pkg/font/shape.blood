@@ -1,0 +1,184 @@
+/// Characters to positioned glyphs: `GSUB` and `GPOS`, left to right.
+namespace font
+
+priv const NON_JOINER_CHAR: u32 = 0x200c
+priv const ZWJ_CHAR: u32 = 0x200d
+
+/// Appends the glyphs of `text` (Unicode scalar values, one script and direction, all in this
+/// font) to `out`. Applies `ccmp`, `locl`, `rlig`, `liga`, `clig`, `calt`, `kern`, `mark` and `mkmk`;
+/// without `ligatures`, `liga`, `clig` and `calt` are off, as with `letter-spacing` in CSS.
+pub fn Font.shape(f: Font, text: [u32], at: view Coords, ligatures: bool, mut out: Vec<Glyph>) {
+    if text.is_empty() { return }
+    let gdef = f.table(b"GDEF")
+    let gsub = tables_of(gdef, f.table(b"GSUB"), false)
+    let gpos = tables_of(gdef, f.table(b"GPOS"), true)
+    let s = Shaper {
+        slots: Vec.with_capacity(text.len() + 8), out: 0, next: 0, places: [], seen: Vec.filled(64, 0u64), subtables: [],
+        flag: 0, past_joiners: true, work: 250_000 + text.len() * 2000, max_len: 16_384 + text.len() * 64, serial: 0,
+        base: NOT_FOUND, base_until: 0, scalars: [],
+    }
+    read_text(f, gsub, text, mut s)
+    let script = script_of(text)
+    let lookups: Vec<u32> = []
+    if !gsub.t.is_empty() { apply_table(mut s, gsub, script, ligatures, mut lookups) }
+
+    s.places.reserve(s.slots.len())
+    for slot in s.slots { s.places.push(Place { advance: f.advance(slot.id, at), dx: 0.0, dy: 0.0, back: 0 }) }
+    s.out = 0
+    s.next = 0
+    if !gpos.t.is_empty() {
+        if !gpos.store.is_empty() && !at.is_default() { region_scalars(gpos.store, at, mut s.scalars) }
+        apply_table(mut s, gpos, script, ligatures, mut lookups)
+    }
+    for i in 0..s.slots.len() {
+        let props = s.slots[i].props
+        if props & (IS_MARK | IS_INVISIBLE) == 0 { continue }
+        // Without GPOS a mark hangs over the glyph before it.
+        if props & IS_MARK != 0 && gpos.t.is_empty() { s.places[i].dx -= s.places[i].advance }
+        s.places[i].advance = 0.0
+    }
+    settle_marks(mut s)
+
+    let space = f.glyph(' ')
+    out.reserve(s.slots.len())
+    for i in 0..s.slots.len() {
+        let slot = s.slots[i]
+        let place = s.places[i]
+        if slot.props & IS_INVISIBLE == 0 {
+            out.push(Glyph { id: slot.id, cluster: slot.cluster, advance: place.advance, dx: place.dx, dy: place.dy })
+        } else if space != 0 {
+            out.push(Glyph { id: space, cluster: slot.cluster, advance: 0.0, dx: 0.0, dy: 0.0 })
+        }
+    }
+}
+
+/// Fills `slots` with the text's glyphs, composed as far as the font has composed ones.
+priv fn read_text(f: Font, x: Tables, text: [u32], mut s: Shaper) {
+    let cluster: u64 = 0
+    let before: u32 = 0
+    // Regional indicators in a row before this character, which pair up as flags.
+    let regional: u32 = 0
+    let comes_apart = false
+    for i in 0..text.len() {
+        let ch = text[i]
+        // Combining marks, emoji sequences and flags are one cluster, like in HarfBuzz.
+        if ch >= 0x300 {
+            let joins = extends_character(ch) || (before == ZWJ_CHAR && is_pictograph(ch)) || joins_syllable(ch)
+            regional = if is_regional(ch) { regional + 1 } else { 0 }
+            if !joins && (regional == 0 || regional % 2 == 1) { cluster = i }
+            if joins && (mark_class(ch) != 0 || joins_syllable(ch)) { comes_apart = true }
+        } else {
+            regional = 0
+            cluster = i
+        }
+        // Without a glyph of its own, the font may still have the parts.
+        if ch >= 0xc0 && f.glyph(ch) == 0 && decompose(ch) != 0 { comes_apart = true }
+        before = ch
+        s.slots.push(Slot { id: ch, cluster: cluster.to_u32(), props: 0, lig: 0 })
+    }
+    if comes_apart { normalize(f, mut s) }
+    for i in 0..s.slots.len() {
+        let slot = s.slots[i]
+        let ch = slot.id
+        let id = f.glyph(ch)
+        if id > 0xffff { id = 0 }
+        slot.id = id
+        if is_ignorable(ch) {
+            slot.props = IS_INVISIBLE
+            if ch == NON_JOINER_CHAR { slot.props |= IS_NON_JOINER }
+            if ch == ZWJ_CHAR { slot.props |= IS_JOINER }
+            if ch == 0x34f || (ch >= 0x180b && ch <= 0x180f) || (ch >= 0xe0020 && ch <= 0xe007f) { slot.props |= IS_HIDDEN }
+        }
+        if x.classes != 0 { slot.props |= class_props(x, id) }
+        else if mark_class(ch) != 0 && mark_class(ch) != SPACING_MARK && !is_ignorable(ch) { slot.props |= IS_MARK }
+        else { slot.props |= IS_BASE }
+        s.slots[i] = slot
+        mark_seen(mut s, id)
+    }
+}
+
+/// Brings marks into canonical order and composes them with their base where the font has the composed character.
+/// Slots hold characters here, not glyphs.
+priv fn normalize(f: Font, mut s: Shaper) {
+    let chars: Vec<Slot> = Vec.with_capacity(s.slots.len() + 8)
+    for i in 0..s.slots.len() {
+        let slot = s.slots[i]
+        let ch = slot.id
+        let has_mark_next = i + 1 < s.slots.len() && mark_class(s.slots[i + 1].id) != 0
+        // A composed character before a mark comes apart, since the mark may belong between its parts.
+        if has_mark_next || mark_class(ch) != 0 || f.glyph(ch) == 0 { push_decomposed(f, slot, mut chars) } else { chars.push(slot) }
+    }
+    order_marks(mut chars)
+
+    s.slots.clear()
+    let starter: u64 = 0
+    let last_class: u32 = 0
+    for i in 0..chars.len() {
+        let slot = chars[i]
+        let class = combining_class(slot.id)
+        let is_mark = mark_class(slot.id) != 0
+        if i > 0 && (is_mark || joins_syllable(slot.id)) && (starter + 1 == s.slots.len() || last_class < class) {
+            let composed = compose(s.slots[starter].id, slot.id)
+            if composed != 0 && f.glyph(composed) != 0 {
+                s.slots[starter].id = composed
+                continue
+            }
+        }
+        s.slots.push(slot)
+        last_class = class
+        if class == 0 { starter = s.slots.len() - 1 }
+    }
+}
+
+/// Appends the character taken apart as far as the font has the parts.
+priv fn push_decomposed(f: Font, slot: Slot, mut chars: Vec<Slot>) {
+    let marks = [0u32; 4]
+    let count: u64 = 0
+    let ch = slot.id
+    // How much to take apart: the longest way that ends in a base the font has.
+    let best = ch
+    let best_count: u64 = 0
+    while count < 4 {
+        let parts = decompose(ch)
+        if parts == 0 || f.glyph(parts >> 16) == 0 { break }
+        marks[count] = parts >> 16
+        count += 1
+        ch = parts & 0xffff
+        if f.glyph(ch) != 0 {
+            best = ch
+            best_count = count
+        }
+    }
+    chars.push(Slot { id: best, ..slot })
+    while best_count > 0 {
+        best_count -= 1
+        chars.push(Slot { id: marks[best_count], ..slot })
+    }
+}
+
+/// Sorts each run of marks by combining class, keeping the order of equals. Runs longer than any real text has stay
+/// as they are.
+priv fn order_marks(mut chars: Vec<Slot>) {
+    let i: u64 = 0
+    while i < chars.len() {
+        if combining_class(chars[i].id) == 0 {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < chars.len() && combining_class(chars[end].id) != 0 { end += 1 }
+        if end - i <= 32 {
+            for j in i + 1..end {
+                let slot = chars[j]
+                let class = combining_class(slot.id)
+                let k = j
+                while k > i && combining_class(chars[k - 1].id) > class {
+                    chars[k] = chars[k - 1]
+                    k -= 1
+                }
+                chars[k] = slot
+            }
+        }
+        i = end
+    }
+}

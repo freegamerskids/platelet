@@ -1,0 +1,122 @@
+namespace picture
+
+priv fn size(w: u32, h: u32) -> Size { Size { w, h } }
+
+test "a cropped output keeps the box's aspect without upscaling" {
+    assert output_size(size(1600, 1200), size(400, 400), true) == size(400, 400)
+    // Smaller than the box: the shorter side wins, still square.
+    assert output_size(size(300, 200), size(400, 400), true) == size(200, 200)
+}
+
+test "a fitted output keeps the source's aspect without upscaling" {
+    assert output_size(size(3000, 1000), size(2400, 1200), false) == size(2400, 800)
+    assert output_size(size(800, 600), size(2400, 1200), false) == size(800, 600)
+}
+
+test "photos over the decode limit are shrunk, not refused" {
+    let banner = size(2400, 1200)
+    for (source, scale, factor) in [
+        (size(4032, 3024), 8u32, 1u32), (size(4080, 3060), 8, 1), (size(4624, 3468), 4, 2), (size(5712, 4284), 4, 2),
+        (size(8064, 6048), 4, 3), (size(5100, 2550), 4, 2),
+    ] {
+        let out = output_size(source, banner, false)
+        let want = wanted_size(source, out)
+        assert jpeg_scale(source, want, out, false) == scale
+        assert png_factor(source, want) == factor
+        // Shrinking may cost oversampling, never output size.
+        assert output_size(eighths(source, scale), banner, false) == out
+    }
+    // Photos that take twice the memory are halved, unless that would cost output size.
+    let photo = size(4032, 3024)
+    assert jpeg_scale(photo, size(3200, 2400), size(1600, 1200), true) == 4
+    assert jpeg_scale(size(3600, 1800), size(3600, 1800), size(2400, 1200), true) == 8
+    // A strip can't be averaged down to nothing.
+    assert png_factor(size(1, 20_000_000), size(1, 20_000_000)) == 1
+}
+
+/// A red 2x2 frame disposed to background, then a 1x1 green frame.
+priv fn two_frame_gif() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"GIF89a\x02\x00\x02\x00\x80\x00\x00\xff\x00\x00\x00\xff\x00")
+    out.push_bytes(b"\x21\xf9\x04\x08\x05\x00\x00\x00")
+    out.push_bytes(b"\x2c\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02\x84\x51\x00")
+    out.push_bytes(b"\x21\xf9\x04\x00\x00\x00\x00\x00")
+    out.push_bytes(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b")
+    out
+}
+
+test "GIF frames are composited with disposal" {
+    let data = two_frame_gif()
+    let gif = Gif.open(data.view_of())?
+    assert gif.count == 2
+    assert gif.next(data.view_of())? == .Some(50)
+    assert gif.canvas.view_of()[0..4].eq(b"\xff\x00\x00\xff")
+    assert gif.next(data.view_of())? == .Some(100)
+    // Frame 1 was cleared to transparent, then the green pixel drawn at (0, 0).
+    assert gif.canvas.view_of()[0..8].eq(b"\x00\xff\x00\xff\x00\x00\x00\x00")
+    assert gif.next(data.view_of())? is .None
+}
+
+test "EXIF orientation reads both byte orders and ignores other values" {
+    assert exif_orientation(b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00") is .Some(6)
+    assert exif_orientation(b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x08\x00\x00") is .Some(8)
+    assert exif_orientation(b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x09\x00\x00\x00") is .None
+    assert exif_orientation(b"II\x2a\x00\xff\xff\xff\xff") is .None
+}
+
+test "orientation 6 turns the left column into the top row" {
+    // 1 2
+    // 3 4
+    let turned = orient(Raster { size: size(2, 2), pixels: [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], opaque: false }, 6)
+    assert turned.pixels.view_of().eq(b"\x03\x03\x03\x03\x01\x01\x01\x01\x04\x04\x04\x04\x02\x02\x02\x02")
+}
+
+/// A stream `Inflate` has to slide its window through many times.
+test "a zlib stream longer than the window inflates in small steps" {
+    let raw: Vec<u8> = []
+    let x: u32 = 1
+    for i in 0..300_000u64 {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+        raw.push(if i % 7 < 3 { (x >> 16).to_u8() } else { (i / 5 % 251).to_u8() })
+    }
+    let packed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let pad = [0u8; 16]
+    packed.push_bytes(pad)
+    let z = Inflate.open(packed.view_of(), 1000)?
+    for i in 0..300u64 {
+        let at = z.next(packed.view_of(), 1000)?
+        assert z.buffer()[at..at + 1000].eq(raw.view_of()[i * 1000..(i + 1) * 1000])
+    }
+    assert (try z.next(packed.view_of(), 1)) is .Err(.DecodeFailed)
+}
+
+test "resampling a flat translucent color keeps it" {
+    let src: Vec<u8> = []
+    for _ in 0..37 * 23u32 { src.push_bytes(b"\xc8\x64\x32\x80") }
+    let all = src.view_of_mut()
+    premultiply(mut all)
+    for (w, h, crop) in [(9u32, 5u32, true), (37, 5, false), (9, 23, false), (1, 1, true), (20, 3, true)] {
+        let out: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0u8)
+        let dst = out.view_of_mut()
+        let resampler = Resampler.new(size(37, 23), size(w, h), crop)
+        resampler.draw(src.view_of(), mut dst, false)
+        for i in 0..(w * h).to_u64() { assert out.view_of()[i * 4..i * 4 + 4].eq(b"\xc7\x64\x32\x80") || out.view_of()[i * 4..i * 4 + 4].eq(b"\xc8\x64\x32\x80") }
+    }
+}
+
+test "a picture is cropped or stretched to its box, smaller or larger" {
+    let data = two_frame_gif()
+    assert natural_size(data.view_of())? == (2, 2)
+    let weights = Weights.new()
+    for (w, h, crop) in [(1u32, 1u32, true), (2, 2, true), (7, 3, true), (5, 9, false)] {
+        let p = decode_to(data.view_of(), w, h, crop, mut weights)?
+        assert p.w == w && p.h == h && p.opaque
+        for i in 0..(w * h).to_u64() { assert p.pixels.view_of()[i * 4..i * 4 + 4].eq(b"\xff\x00\x00\xff") }
+    }
+}
+
+test "foreign and empty input is unsupported" {
+    let weights = Weights.new()
+    assert (try natural_size(b"")) is .Err(.Unsupported)
+    assert (try decode_to(b"BM not an image we take", 8, 8, false, mut weights)) is .Err(.Unsupported)
+}

@@ -1,0 +1,7 @@
+/// Stylesheets and the cascade.
+Package {
+    name: "css"
+    src: "."
+    caps: []
+    deps: [Dep { name: "base" }]
+}

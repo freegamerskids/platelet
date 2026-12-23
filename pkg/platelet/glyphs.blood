@@ -1,0 +1,70 @@
+/// Rasterized glyphs, kept between renders.
+namespace platelet
+
+/// Horizontal positions per pixel; vertically, baselines are on whole pixels.
+priv const STEPS: f32 = 4.0
+/// Coverage bytes after which the cache starts over.
+priv const MAX_GLYPH_BYTES: u64 = 8_000_000
+
+@derive(Copy, Eq)
+priv struct GlyphKey { face: u32, glyph: u32, size: u32, weight: u32, step: u32 }
+
+pub struct GlyphCache {
+    /// Open addressing: an index into `keys` plus one, or 0.
+    slots: Vec<u32>
+    keys: Vec<GlyphKey>
+    masks: Vec<raster.Mask>
+    bytes: u64
+    outline: base.Path
+}
+
+pub fn GlyphCache.new() -> GlyphCache { GlyphCache { slots: Vec.filled(1024, 0u32), keys: [], masks: [], bytes: 0, outline: base.Path.new() } }
+
+@overflow(wrap)
+priv fn GlyphKey.hash(k: GlyphKey) -> u64 {
+    let h = (k.glyph.to_u64() | (k.face.to_u64() << 20) | (k.step.to_u64() << 40)) ^ (k.size.to_u64() << 24) ^ (k.weight.to_u64() << 8)
+    let m = h * 0x9e37_79b9_7f4a_7c15
+    m ^ (m >> 32)
+}
+
+/// The slot holding `k`, or the empty one where it belongs.
+@overflow(wrap)
+priv fn GlyphCache.slot(c: GlyphCache, k: GlyphKey) -> u64 {
+    let last = c.slots.len() - 1
+    let at = k.hash() & last
+    while c.slots[at] != 0 && c.keys[c.slots[at].to_u64() - 1] != k { at = (at + 1) & last }
+    at
+}
+
+/// The index in `masks` of a glyph at `size` device pixels per em, `step` quarters of a pixel to
+/// the right.
+pub fn GlyphCache.mask_of(mut c: GlyphCache, fonts: text.Fonts, face: u32, glyph: u32, size: f32, weight: f32, step: u32) -> u64 {
+    let key = GlyphKey { face, glyph, size: size.to_bits(), weight: weight.to_bits(), step }
+    let at = c.slot(key)
+    if c.slots[at] != 0 { return c.slots[at].to_u64() - 1 }
+    if c.bytes > MAX_GLYPH_BYTES {
+        c = GlyphCache.new()
+        at = c.slot(key)
+    }
+    let f = fonts.faces.get_view(face.to_u64())
+    c.outline.clear()
+    let mask = if f is .Some(selected) {
+        let coords = selected.font.coords(weight)
+        selected.font.outline(glyph, coords, mut c.outline)
+        let em = std.f32.max(selected.font.metrics(coords).units_per_em, 1.0)
+        raster.Mask.of(c.outline, size / em, 0.0 - size / em, step.to_f32() / STEPS, 0.0)
+    } else { raster.Mask.of(c.outline, 1.0, 1.0, 0.0, 0.0) }
+    c.bytes += mask.coverage.len() + 64
+    c.keys.push(key)
+    c.masks.push(move mask)
+    c.slots[at] = c.keys.len().to_u32()
+    let index = c.keys.len() - 1
+    if c.keys.len() * 2 > c.slots.len() {
+        c.slots = Vec.filled(c.slots.len() * 2, 0u32)
+        for i in 0..c.keys.len() {
+            let to = c.slot(c.keys[i])
+            c.slots[to] = i.to_u32() + 1
+        }
+    }
+    index
+}

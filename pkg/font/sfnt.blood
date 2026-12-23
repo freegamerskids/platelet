@@ -1,0 +1,32 @@
+/// The table directory of an sfnt file, and big-endian reads that never trap.
+namespace font
+
+@derive(Copy, Eq, Show)
+pub struct Table { pub start: u64, pub end: u64 }
+
+/// Reads past the end of `d` are 0, so parsers stay in bounds on damaged files.
+@inline
+pub fn u8_at(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+@inline
+pub fn u16_at(d: [u8], at: u64) -> u32 { if d.len() >= 2 && at <= d.len() - 2 { std.bytes.load_u16_be(d, at).to_u32() } else { 0 } }
+@inline
+pub fn i16_at(d: [u8], at: u64) -> i32 { u16_at(d, at).to_u16().to_i16().to_i32() }
+@inline
+pub fn u32_at(d: [u8], at: u64) -> u32 { if d.len() >= 4 && at <= d.len() - 4 { std.bytes.load_u32_be(d, at) } else { 0 } }
+
+/// The bytes of a table, empty if the font doesn't have it.
+pub fn Font.table(f: Font, tag: [u8]) -> [u8] {
+    let d = f.data.view_of()
+    let count = u16_at(d, 4).to_u64()
+    for i in 0..count {
+        let at = 12 + i * 16
+        if at + 16 > d.len() { break }
+        if d[at..at + 4].eq(tag) {
+            let start = u32_at(d, at + 8).to_u64()
+            let len = u32_at(d, at + 12).to_u64()
+            if start > d.len() || len > d.len() - start { return d[0..0] }
+            return d[start..start + len]
+        }
+    }
+    d[0..0]
+}

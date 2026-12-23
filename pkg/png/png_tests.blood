@@ -1,0 +1,174 @@
+namespace png
+
+/// Where IHDR keeps it: 2 RGB, 3 indexed, 6 RGBA.
+priv const COLOR_TYPE: u64 = 25
+
+@derive(Copy)
+priv struct Noise { state: u32 }
+
+@overflow(wrap)
+priv fn Noise.next(mut n: Noise) -> u32 {
+    n.state = n.state * 1_103_515_245 + 12_345
+    n.state >> 16
+}
+
+/// What a decoder should return: colors divided by alpha, to the nearest integer.
+priv fn straightened(pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..pixels.len() {
+        let a = pixels[i | 3].to_u32()
+        let v = pixels[i].to_u32()
+        out.push(if i % 4 == 3 { a.to_u8() } else if a == 0 { 0 } else { std.num.min<u32>((v * 255 * 2 + a) / (a * 2), 255).to_u8() })
+    }
+    out
+}
+
+/// Encodes, checks that Blood's decoder returns the input, and returns the file.
+priv fn round_trip(pixels: Vec<u8>, w: u32, h: u32, opaque: bool) -> Vec<u8> needs { std.test.Asserts } fails { image.Error } {
+    let file: Vec<u8> = []
+    encode(pixels, w, h, opaque, mut file)
+    let back = image.png_decode(file, image.Caps.default(), .Libpng)?
+    assert back.w == w && back.h == h
+    assert back.pixels.view_of().eq(straightened(pixels).view_of())
+    file
+}
+
+priv fn noise_image(w: u32, h: u32, opaque: bool, seed: u32) -> Vec<u8> {
+    let n = Noise { state: seed }
+    let out: Vec<u8> = []
+    for _ in 0..(w * h).to_u64() {
+        let a = if opaque { 255 } else { n.next() & 255 }
+        for _ in 0..3u32 { out.push(((n.next() & 255) * a / 255).to_u8()) }
+        out.push(a.to_u8())
+    }
+    out
+}
+
+/// A dark card with a disc, a gradient bar and rows of a repeated shape, like text.
+priv fn card(w: u32, h: u32, opaque: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_i32() - 40
+            let dy = y.to_i32() - 40
+            let r = dx * dx + dy * dy
+            let ink = (x * 7 % 23) * (y % 20) % 256
+            if r < 900 { out.push_bytes(b"\xff\x6a\x3c\xff") }
+            else if r < 1000 && !opaque { out.push_bytes(b"\x60\x20\x10\x80") }
+            else if y > h / 2 && y < h / 2 + 20 && x > w / 3 { out.push(ink.to_u8()); out.push(ink.to_u8()); out.push((ink / 2).to_u8()); out.push(255) }
+            else if y > h - 10 { out.push((x % 256).to_u8()); out.push((x / 8 % 256).to_u8()); out.push(y.to_u8()); out.push(255) }
+            else { out.push_bytes(b"\x18\x14\x10\xff") }
+        }
+    }
+    out
+}
+
+test "every width round-trips, opaque and not" {
+    for w in 1..71u32 {
+        let _ = round_trip(noise_image(w, 5, true, w), w, 5, true)?
+        let _ = round_trip(noise_image(w, 5, false, w), w, 5, false)?
+        let _ = round_trip(card(w, 90, true), w, 90, true)?
+    }
+}
+
+test "single rows and columns round-trip" {
+    for (w, h) in [(1u32, 1u32), (1, 700), (700, 1), (2, 2), (40_000, 1), (1, 9000)] {
+        let _ = round_trip(noise_image(w, h, true, 7), w, h, true)?
+        let _ = round_trip(noise_image(w, h, false, 7), w, h, false)?
+    }
+}
+
+test "noise is stored almost without overhead" {
+    let file = round_trip(noise_image(300, 300, true, 3), 300, 300, true)?
+    assert file.len() < 300 * 901 + 300
+}
+
+test "one color takes next to nothing" {
+    let pixels: Vec<u8> = []
+    for _ in 0..1200 * 630u32 { pixels.push_bytes(b"\x18\x14\x10\xff") }
+    let file = round_trip(pixels, 1200, 630, true)?
+    assert file.len() < 1000
+}
+
+test "cards round-trip" {
+    assert round_trip(card(600, 400, true), 600, 400, true)?[COLOR_TYPE] == 2
+    assert round_trip(card(600, 400, false), 600, 400, false)?[COLOR_TYPE] == 6
+}
+
+/// 256 colors with alpha from 0 to 255, then one more.
+test "up to 256 colors make a palette, with their alpha" {
+    let pixels: Vec<u8> = []
+    for y in 0..100u32 {
+        for x in 0..256u32 {
+            pixels.push((x / 2).to_u8())
+            pixels.push(0)
+            pixels.push((if y % 9 == 0 { x } else { x / 3 * 3 }).to_u8())
+            pixels.push((if y % 9 == 0 { x } else { x / 3 * 3 }).to_u8())
+        }
+    }
+    for i in 0..256 * 100u64 { pixels[i * 4] = pixels[i * 4 + 3] / 2 }
+    assert round_trip(pixels, 256, 100, false)?[COLOR_TYPE] == 3
+    pixels[256 * 50 * 4] = 7
+    pixels[256 * 50 * 4 + 1] = 7
+    pixels[256 * 50 * 4 + 3] = 9
+    assert round_trip(pixels, 256, 100, false)?[COLOR_TYPE] == 6
+}
+
+test "repeated rows and tiles round-trip" {
+    let row = noise_image(500, 1, true, 5)
+    let rows: Vec<u8> = []
+    for _ in 0..200u32 { rows.push_bytes(row) }
+    // Once the row itself, then a few bits for each repetition.
+    assert round_trip(rows, 500, 200, true)?.len() < 4000
+    let tiles: Vec<u8> = []
+    for y in 0..200u64 { for x in 0..500u64 { tiles.push_bytes(row.view_of()[(x % 8 + y % 8 * 8) * 4..(x % 8 + y % 8 * 8) * 4 + 4]) } }
+    let _ = round_trip(tiles, 500, 200, true)?
+}
+
+/// Every premultiplied color of every alpha, and more colors than alpha allows, clamped.
+test "alpha is divided out with rounding" {
+    let pixels: Vec<u8> = []
+    for a in 0..256u32 {
+        for c in 0..256u32 {
+            pixels.push(c.to_u8())
+            pixels.push((c * a / 255).to_u8())
+            pixels.push((255 - c).to_u8())
+            pixels.push(a.to_u8())
+        }
+    }
+    let _ = round_trip(pixels, 256, 256, false)?
+}
+
+test "impossible sizes append nothing" {
+    let out: Vec<u8> = [1]
+    for (w, h) in [(0u32, 4u32), (4, 0), (2, 2), (0xffff_ffff, 0xffff_ffff), (1, 0x8000_0000)] {
+        encode(b"\x00\x00\x00\xff", w, h, true, mut out)
+        assert out.len() == 1
+    }
+}
+
+test "code lengths are optimal, and complete when limited" {
+    let lens = [0u8; 288]
+    let freq = [0u32; 288]
+    // Huffman's own example: 15, 7, 6, 6, 5 take 87 bits.
+    for (i, f) in [(3u64, 15u32), (50, 7), (90, 6), (100, 6), (287, 5)] { freq[i] = f }
+    code_lengths(freq, 14, mut lens)
+    assert lens[3] == 1 && lens[50] == 3 && lens[90] == 3 && lens[100] == 3 && lens[287] == 3
+    // Fibonacci frequencies want codes of up to 24 bits.
+    let a: u32 = 1
+    let b: u32 = 1
+    freq = [0; 288]
+    for i in 0..25u64 {
+        freq[i] = a
+        let next = a + b
+        a = b
+        b = next
+    }
+    code_lengths(freq, 14, mut lens)
+    let filled: u32 = 0
+    for i in 0..25u64 {
+        assert lens[i] >= 1 && lens[i] <= 14
+        filled += 1u32 << (14 - lens[i].to_u32())
+    }
+    assert filled == 1u32 << 14
+}

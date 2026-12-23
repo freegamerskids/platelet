@@ -1,0 +1,319 @@
+/// Reads values out of tokens.
+namespace css
+
+/// The value isn't valid, or isn't something [[Style]] can hold.
+@derive(Copy)
+pub struct Bad {}
+
+/// What relative units and `currentColor` stand for.
+@derive(Copy)
+pub struct Context {
+    em: f32
+    rem: f32
+    /// One hundredth of the viewport.
+    vw: f32
+    vh: f32
+    color: base.Color
+}
+
+/// A position in the tokens of one value.
+pub struct Parser {
+    tokens: [Token]
+    bytes: [u8]
+    at: u64
+    end: u64
+    context: Context
+    /// Set once a result depended on [[context]].
+    relative: bool
+    /// Set when a part was understood but can't be drawn, and was left out.
+    partial: bool
+    depth: u32
+}
+
+/// `calc()` and friends nested deeper than this are invalid.
+priv const MAX_DEPTH: u32 = 32
+
+/// Chrome's limit on lengths.
+priv const MAX_LENGTH: f64 = 33_554_432.0
+
+/// Reads the tokens of `span`.
+pub fn Parser.new(t: Tokens, span: Span, context: Context) -> Parser {
+    Parser { tokens: t.list.view_of(), bytes: t.bytes.view_of(), at: span.from.to_u64(), end: span.to.to_u64(), context, relative: false, partial: false, depth: 0 }
+}
+
+/// Moves past spaces.
+pub fn Parser.skip(mut p: Parser) {
+    while p.at < p.end && p.tokens[p.at].kind == TokenKind.Space { p.at += 1 }
+}
+
+/// Whether nothing but spaces is left.
+pub fn Parser.done(mut p: Parser) -> bool {
+    p.skip()
+    p.at >= p.end
+}
+
+/// The next token that isn't a space, without taking it.
+pub fn Parser.next(mut p: Parser) -> Token fails { Bad } {
+    if p.done() { fail Bad {} }
+    p.tokens[p.at]
+}
+
+/// Whether the next token that isn't a space is of this kind.
+pub fn Parser.is_next(mut p: Parser, kind: TokenKind) -> bool { !p.done() && p.tokens[p.at].kind == kind }
+
+/// Moves past the next token if it is of this kind.
+pub fn Parser.take(mut p: Parser, kind: TokenKind) -> bool {
+    let found = p.is_next(kind)
+    if found { p.at += 1 }
+    found
+}
+
+/// Moves past the next token if it is this character.
+pub fn Parser.take_delim(mut p: Parser, ch: u8) -> bool {
+    let found = p.is_next(.Delim) && p.tokens[p.at].ch == ch
+    if found { p.at += 1 }
+    found
+}
+
+/// Takes the identifier `word`, which must be lowercase.
+pub fn Parser.word(mut p: Parser, word: str) -> bool {
+    let found = p.is_next(.Ident) && is_word(p.tokens[p.at].text(p.bytes), word)
+    if found { p.at += 1 }
+    found
+}
+
+/// Whether a function called `name` is next.
+pub fn Parser.is_call(mut p: Parser, name: str) -> bool {
+    p.is_next(.Function) && is_word(p.tokens[p.at].text(p.bytes), name)
+}
+
+/// A parser for the contents of the block or function that is next, moving past it.
+/// [[Parser.finish]] and [[Parser.leave]] end it.
+pub fn Parser.enter(mut p: Parser) -> Parser fails { Bad } {
+    let open = p.next()?
+    if !open.opens() || p.depth >= MAX_DEPTH { fail Bad {} }
+    let from = p.at + 1
+    p.at = open.mate.to_u64() + 1
+    Parser { at: from, end: open.mate.to_u64(), relative: false, partial: false, depth: p.depth + 1, ..p }
+}
+
+/// What a finished inner parser found out about the whole value.
+@derive(Copy)
+pub struct Findings { relative: bool, partial: bool }
+
+/// Fails if something is left.
+pub fn Parser.finish(mut p: Parser) -> Findings fails { Bad } {
+    if !p.done() { fail Bad {} }
+    Findings { relative: p.relative, partial: p.partial }
+}
+
+/// Adds what an inner parser found out to the outer one.
+pub fn Parser.leave(mut p: Parser, inner: Findings) {
+    p.relative = p.relative || inner.relative
+    p.partial = p.partial || inner.partial
+}
+
+/// The types a math function can have.
+@derive(Copy, Eq, Show)
+pub enum QuantityKind { Number, Length, Angle }
+
+/// A number, an angle in degrees, or `value` pixels plus `share` of the container. `has_value` and
+/// `has_share` tell which units were written, so that validity doesn't depend on the numbers.
+@derive(Copy, Eq, Show)
+pub struct Quantity { kind: QuantityKind, value: f64, share: f64, has_value: bool, has_share: bool }
+
+/// A plain number.
+pub fn Quantity.number(value: f64) -> Quantity { Quantity { kind: .Number, value, share: 0.0, has_value: true, has_share: false } }
+
+priv fn viewport_length(p: Parser, unit: Unit, value: f64) -> f64 {
+    let c = p.context
+    value * match unit {
+        .Em => c.em,
+        .Rem => c.rem,
+        .Vw => c.vw,
+        .Vh => c.vh,
+        .Vmin => std.f32.min(c.vw, c.vh),
+        .Vmax => std.f32.max(c.vw, c.vh),
+        _ => 1.0,
+    }.to_f64()
+}
+
+/// A number, percentage, length or angle, or a math function that gives one.
+pub fn Parser.quantity(mut p: Parser) -> Quantity fails { Bad } {
+    let token = p.next()?
+    let length = Quantity { kind: .Length, value: 0.0, share: 0.0, has_value: false, has_share: false }
+    match token.kind {
+        .Number => {
+            p.at += 1
+            Quantity.number(token.value)
+        }
+        .Percent => {
+            p.at += 1
+            Quantity { share: token.value / 100.0, has_share: true, ..length }
+        }
+        .Dimension => {
+            p.at += 1
+            match token.unit {
+                .Unknown => fail Bad {},
+                .Deg => Quantity { kind: .Angle, ..Quantity.number(token.value) },
+                .Px => Quantity { value: token.value, has_value: true, ..length },
+                _ => {
+                    p.relative = true
+                    Quantity { value: viewport_length(p, token.unit, token.value), has_value: true, ..length }
+                }
+            }
+        }
+        .Function => p.math()?,
+        _ => fail Bad {},
+    }
+}
+
+priv fn add(a: Quantity, b: Quantity, sign: f64) -> Quantity fails { Bad } {
+    if a.kind != b.kind { fail Bad {} }
+    Quantity { kind: a.kind, value: a.value + sign * b.value, share: a.share + sign * b.share, has_value: a.has_value || b.has_value, has_share: a.has_share || b.has_share }
+}
+
+priv fn scale(a: Quantity, by: f64) -> Quantity {
+    // A part that isn't there stays 0, even times infinity.
+    Quantity { value: if a.has_value { a.value * by } else { 0.0 }, share: if a.has_share { a.share * by } else { 0.0 }, ..a }
+}
+
+/// Fails for a mix of lengths and percentages, which only the container's size can order.
+priv fn is_less(a: Quantity, b: Quantity) -> bool fails { Bad } {
+    if a.kind != b.kind || a.has_value != b.has_value || a.has_share != b.has_share || (a.has_value && a.has_share) { fail Bad {} }
+    if a.has_share { a.share < b.share } else { a.value < b.value }
+}
+
+/// `calc()`, `min()`, `max()` or `clamp()`.
+pub fn Parser.math(mut p: Parser) -> Quantity fails { Bad } {
+    let is_min = p.is_call("min")
+    let is_max = p.is_call("max")
+    let is_clamp = p.is_call("clamp")
+    if !is_min && !is_max && !is_clamp && !p.is_call("calc") && !p.is_call("-webkit-calc") { fail Bad {} }
+    let inner = p.enter()?
+    let result = inner.sum()?
+    if is_clamp {
+        // max(low, min(value, high))
+        if !inner.take(.Comma) { fail Bad {} }
+        let value = inner.sum()?
+        if !inner.take(.Comma) { fail Bad {} }
+        let high = inner.sum()?
+        let capped = if is_less(high, value)? { high } else { value }
+        if is_less(result, capped)? { result = capped }
+    } else if is_min || is_max {
+        while inner.take(.Comma) {
+            let other = inner.sum()?
+            let less = is_less(other, result)?
+            if less == is_min { result = other }
+        }
+    }
+    let findings = inner.finish()?
+    p.leave(findings)
+    result
+}
+
+priv fn Parser.sum(mut p: Parser) -> Quantity fails { Bad } {
+    let total = p.product()?
+    loop {
+        // `+` and `-` need spaces around them.
+        let spaced = p.at < p.end && p.tokens[p.at].kind == TokenKind.Space
+        let sign = if p.take_delim('+') { 1.0 } else if p.take_delim('-') { -1.0 } else { break }
+        if !spaced || p.at >= p.end || p.tokens[p.at].kind != TokenKind.Space { fail Bad {} }
+        total = add(total, p.product()?, sign)?
+    }
+    total
+}
+
+priv fn Parser.product(mut p: Parser) -> Quantity fails { Bad } {
+    let total = p.operand()?
+    loop {
+        let before = p.at
+        if p.take_delim('*') {
+            let by = p.operand()?
+            total = if by.kind == QuantityKind.Number {
+                scale(total, by.value)
+            } else if total.kind == QuantityKind.Number {
+                scale(by, total.value)
+            } else {
+                fail Bad {}
+            }
+        } else if p.take_delim('/') {
+            let by = p.operand()?
+            if by.kind != QuantityKind.Number { fail Bad {} }
+            total = scale(total, 1.0 / by.value)
+        } else {
+            // The sum needs to see the space before its `+`.
+            p.at = before
+            break
+        }
+    }
+    total
+}
+
+priv fn Parser.operand(mut p: Parser) -> Quantity fails { Bad } {
+    if p.is_next(.OpenParen) {
+        let inner = p.enter()?
+        let result = inner.sum()?
+        let findings = inner.finish()?
+        p.leave(findings)
+        return result
+    }
+    if p.word("infinity") { return Quantity.number(std.f64.INFINITY) }
+    if p.word("-infinity") { return Quantity.number(std.f64.NEG_INFINITY) }
+    if p.word("pi") { return Quantity.number(std.f64.PI) }
+    if p.word("e") { return Quantity.number(std.f64.E) }
+    p.quantity()?
+}
+
+/// A finite value within `limit` of 0; NaN becomes 0.
+priv fn bounded(v: f64, limit: f64) -> f32 {
+    if !(v > -limit) { if v <= -limit { (-limit).to_f32() } else { 0.0 } } else if v > limit { limit.to_f32() } else { v.to_f32() }
+}
+
+/// Which lengths a property takes.
+@derive(Copy, Eq, Show)
+pub struct Range { percent: bool, negative: bool }
+
+/// A length in pixels, a percentage or a sum of both, as `range` allows. 0 needs no unit.
+pub fn Parser.length(mut p: Parser, range: Range) -> Len fails { Bad } {
+    let literal = p.next()?.kind != TokenKind.Function
+    let q = p.quantity()?
+    if q.kind != QuantityKind.Length && !(q.kind == QuantityKind.Number && literal && q.value == 0.0) { fail Bad {} }
+    if q.has_share && !range.percent { fail Bad {} }
+    if !range.negative && (q.value < 0.0 || q.share < 0.0) {
+        if literal { fail Bad {} }
+        // A calculated one is clamped instead, which only the container can do for a mix.
+        if !q.has_share { q.value = 0.0 } else if !q.has_value { q.share = 0.0 }
+    }
+    Len { auto: false, px: bounded(q.value, MAX_LENGTH), pct: bounded(q.share, MAX_LENGTH) }
+}
+
+/// A number without a unit.
+pub fn Parser.number(mut p: Parser) -> f32 fails { Bad } {
+    let q = p.quantity()?
+    if q.kind != QuantityKind.Number { fail Bad {} }
+    bounded(q.value, MAX_LENGTH)
+}
+
+/// Not below 0; clamped if calculated.
+pub fn Parser.positive(mut p: Parser) -> f32 fails { Bad } {
+    let literal = p.next()?.kind == TokenKind.Number
+    let v = p.number()?
+    if v < 0.0 && literal { fail Bad {} }
+    std.f32.max(v, 0.0)
+}
+
+/// A whole number; a calculated one is rounded.
+pub fn Parser.integer(mut p: Parser) -> i32 fails { Bad } {
+    let literal = p.next()?.kind == TokenKind.Number
+    let v = p.number()?
+    if literal && v != v.floor() { fail Bad {} }
+    v.round().to_i32()
+}
+
+/// In degrees. A bare 0 is allowed where the grammar of `<angle>` still takes it.
+pub fn Parser.angle(mut p: Parser) -> f64 fails { Bad } {
+    let q = p.quantity()?
+    if q.kind != QuantityKind.Angle && !(q.kind == QuantityKind.Number && q.value == 0.0) { fail Bad {} }
+    bounded(q.value, MAX_LENGTH).to_f64()
+}

@@ -1,0 +1,244 @@
+/// WebP stills and animations. `image` decodes one bitstream at a time; this reads the container
+/// as leniently as `image-webp` does, wraps each bitstream as a plain still for it, and
+/// composites animation frames.
+namespace picture
+
+/// Offsets of a chunk's payload in the input.
+@derive(Copy)
+priv struct Span { at: u64, len: u64 }
+
+priv const NO_SPAN: Span = Span { at: 0, len: 0 }
+
+pub struct Webp {
+    pub size: Size
+    /// Frames of an animation; 0 for a still.
+    pub count: u32
+    pub animated: bool
+    pub has_alpha: bool
+    /// The composited frame after [[Webp.next]]. Its alpha counts only when `has_alpha`.
+    pub canvas: Vec<u8>
+    priv color: Span
+    priv lossless: bool
+    priv alpha: Span
+    priv at: u64
+    priv shown: u32
+    priv wrapped: Vec<u8>
+    priv frame: Vec<u8>
+}
+
+pub fn Webp.empty() -> Webp {
+    Webp {
+        size: Size { w: 0, h: 0 }, count: 0, animated: false, has_alpha: false, canvas: [], color: NO_SPAN,
+        lossless: false, alpha: NO_SPAN, at: 0, shown: 0, wrapped: [], frame: [],
+    }
+}
+
+/// The payload of the chunk at `at`, which must lie inside `data`.
+priv fn chunk_span(data: [u8], at: u64) -> Span fails { Fault } {
+    if at + 8 > data.len() { fail Fault.DecodeFailed }
+    let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+    if len > data.len() - at - 8 { fail Fault.DecodeFailed }
+    Span { at: at + 8, len }
+}
+
+pub fn Webp.open(data: [u8]) -> Webp fails { Fault } {
+    if data.len() < 25 { fail Fault.DecodeFailed }
+    let w = Webp.empty()
+    let kind = data[12..16]
+    if data.len() < 30 && !kind.eq(b"VP8L") { fail Fault.DecodeFailed }
+    if kind.eq(b"VP8 ") {
+        w.color = chunk_span(data, 12)?
+        w.size = Size { w: (std.bytes.load_u16_le(data, 26) & 0x3fff).to_u32(), h: (std.bytes.load_u16_le(data, 28) & 0x3fff).to_u32() }
+    } else if kind.eq(b"VP8L") {
+        w.color = chunk_span(data, 12)?
+        w.lossless = true
+        let bits = std.bytes.load_u32_le(data, 21)
+        w.size = Size { w: (bits & 0x3fff) + 1, h: ((bits >> 14) & 0x3fff) + 1 }
+        w.has_alpha = (bits >> 28) & 1 != 0
+    } else if kind.eq(b"VP8X") {
+        w.open_extended(data)?
+    } else {
+        fail Fault.DecodeFailed
+    }
+    if w.size.w == 0 || w.size.h == 0 { fail Fault.DecodeFailed }
+    if w.animated {
+        if w.size.pixels() > MAX_ANIMATION_CANVAS_PIXELS { fail Fault.TooLarge }
+        if w.count == 0 { fail Fault.DecodeFailed }
+        if w.count > MAX_FRAMES { fail Fault.TooLarge }
+        w.canvas = Vec.filled(w.size.pixels() * 4, 0u8)
+    }
+    w
+}
+
+priv fn Webp.open_extended(mut w: Webp, data: [u8]) fails { Fault } {
+    let flags = data[20]
+    w.animated = flags & 0x02 != 0
+    w.has_alpha = flags & 0x10 != 0
+    w.size = Size { w: std.bytes.load_u24_le(data, 24) + 1, h: std.bytes.load_u24_le(data, 27) + 1 }
+    let has_anim = false
+    let has_exif = false
+    let has_xmp = false
+    let has_lossy = false
+    let has_lossless = false
+    let lossless = NO_SPAN
+    let head = std.bytes.load_u32_le(data, 16).to_u64()
+    let at = 20 + head + (head & 1)
+    let end = at + std.bytes.load_u32_le(data, 4).to_u64()
+    while at + 8 <= data.len() && at + 12 < end {
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        let kind = data[at..at + 4]
+        let span = Span { at: at + 8, len }
+        if kind.eq(b"ANMF") {
+            if len < 24 || at + 24 > data.len() { fail Fault.DecodeFailed }
+            if w.count == 0 { w.at = at }
+            w.count += 1
+        } else if kind.eq(b"ANIM") { has_anim = true }
+        else if kind.eq(b"EXIF") { has_exif = true }
+        else if kind.eq(b"XMP ") { has_xmp = true }
+        else if kind.eq(b"ALPH") { if w.alpha.len == 0 { w.alpha = span } }
+        else if kind.eq(b"VP8 ") { if !has_lossy { w.color = span }; has_lossy = true }
+        else if kind.eq(b"VP8L") { if !has_lossless { lossless = span }; has_lossless = true }
+        at += 8 + len + (len & 1)
+    }
+    if (flags & 0x08 != 0 && !has_exif) || (flags & 0x04 != 0 && !has_xmp) { fail Fault.DecodeFailed }
+    if w.animated {
+        if !has_anim || w.count == 0 { fail Fault.DecodeFailed }
+        return
+    }
+    w.count = 0
+    if has_lossy == has_lossless { fail Fault.DecodeFailed }
+    if has_lossless {
+        w.lossless = true
+        w.color = lossless
+        w.alpha = NO_SPAN
+    } else if w.has_alpha {
+        if w.alpha.len == 0 || w.alpha.at + w.alpha.len > data.len() { fail Fault.DecodeFailed }
+    } else {
+        w.alpha = NO_SPAN
+    }
+    if w.color.at + w.color.len > data.len() { fail Fault.DecodeFailed }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, name: [u8], body: [u8]) {
+    out.push_bytes(name)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+}
+
+/// Decodes one bitstream into `out` as RGBA, by way of a minimal still file in `file`.
+priv fn decode_bitstream(data: [u8], color: Span, lossless: bool, alpha: Span, size: Size, mut file: Vec<u8>, mut out: Vec<u8>) fails { Fault } {
+    let body = data[color.at..color.at + color.len]
+    file.clear()
+    file.push_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+    if lossless {
+        push_chunk(mut file, b"VP8L", body)
+    } else {
+        if alpha.len > 0 {
+            let head = [0u8; 10]
+            head[0] = 0x10
+            std.bytes.store_u32_le_slice(mut head, 4, (size.w - 1) & 0xff_ffff)
+            head[7] = ((size.h - 1) & 0xff).to_u8()
+            head[8] = (((size.h - 1) >> 8) & 0xff).to_u8()
+            head[9] = (((size.h - 1) >> 16) & 0xff).to_u8()
+            push_chunk(mut file, b"VP8X", head)
+            push_chunk(mut file, b"ALPH", data[alpha.at..alpha.at + alpha.len])
+        }
+        push_chunk(mut file, b"VP8 ", body)
+    }
+    let riff = (file.len() - 8).to_u32()
+    let whole = file.view_of_mut()
+    std.bytes.store_u32_le_slice(mut whole, 4, riff)
+    out.clear()
+    let caps = image.Caps { max_pixels: MAX_DECODE_PIXELS }
+    let header = image.decode_into(file.view_of(), caps, mut out) catch { e => fail fault_of(e) }
+    if header.w != size.w || header.h != size.h { fail Fault.DecodeFailed }
+}
+
+/// Decodes a still that [[Webp.open]] accepted.
+pub fn Webp.still(mut w: Webp, data: [u8]) -> Raster fails { Fault } {
+    if w.size.pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+    let pixels: Vec<u8> = []
+    decode_bitstream(data, w.color, w.lossless, w.alpha, w.size, mut w.wrapped, mut pixels)?
+    w.wrapped = []
+    if !w.has_alpha && w.lossless {
+        let all = pixels.view_of_mut()
+        hide_alpha(mut all)
+    }
+    let opaque = !w.has_alpha || all_opaque(pixels.view_of())
+    Raster { size: w.size, pixels: move pixels, opaque }
+}
+
+/// Sets every alpha byte to 255.
+pub fn hide_alpha(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 { std.bytes.store_u32_le_slice(mut pixels, i * 4, std.bytes.load_u32_le(pixels, i * 4) | 0xff00_0000) }
+}
+
+/// Composites the next animation frame and returns its display time, or `.None` after the last.
+/// `data` is the slice given to [[Webp.open]]. Like `image-webp`, which never has a background
+/// color to clear with, this leaves a frame disposed "to background" in place.
+pub fn Webp.next(mut w: Webp, data: [u8]) -> Option<u32> fails { Fault } {
+    if w.shown == w.count { return .None }
+    let chunk = chunk_span(data, w.at)?
+    if !data[w.at..w.at + 4].eq(b"ANMF") || chunk.len < 32 { fail Fault.DecodeFailed }
+    let end = chunk.at + chunk.len
+    let x = std.bytes.load_u24_le(data, chunk.at) * 2
+    let y = std.bytes.load_u24_le(data, chunk.at + 3) * 2
+    let size = Size { w: std.bytes.load_u24_le(data, chunk.at + 6) + 1, h: std.bytes.load_u24_le(data, chunk.at + 9) + 1 }
+    if x + size.w > w.size.w || y + size.h > w.size.h { fail Fault.DecodeFailed }
+    let duration = std.bytes.load_u24_le(data, chunk.at + 12)
+    let blend = data[chunk.at + 15] & 2 == 0
+    let at = chunk.at + 16
+    let alpha = NO_SPAN
+    if data[at..at + 4].eq(b"ALPH") {
+        alpha = chunk_span(data, at)?
+        at = alpha.at + alpha.len + (alpha.len & 1)
+    }
+    let color = chunk_span(data, at)?
+    if color.at + color.len > end { fail Fault.DecodeFailed }
+    let lossless = data[at..at + 4].eq(b"VP8L")
+    if (lossless && alpha.len > 0) || (!lossless && !data[at..at + 4].eq(b"VP8 ")) { fail Fault.DecodeFailed }
+    decode_bitstream(data, color, lossless, alpha, size, mut w.wrapped, mut w.frame)?
+    let canvas = w.canvas.view_of_mut()
+    composite(w.frame.view_of(), size, mut canvas, w.size.w.to_u64(), x.to_u64(), y.to_u64(), blend && (lossless || alpha.len > 0))
+    w.at = end + (chunk.len & 1)
+    w.shown += 1
+    .Some(duration)
+}
+
+@overflow(wrap)
+priv fn composite(frame: [u8], size: Size, mut canvas: [u8], width: u64, x: u64, y: u64, blend: bool) {
+    let row_bytes = size.w.to_u64() * 4
+    for row in 0..size.h.to_u64() {
+        let from = frame[row * row_bytes..(row + 1) * row_bytes]
+        let start = ((y + row) * width + x) * 4
+        if !blend {
+            let _ = std.slice.copy_bytes(mut canvas[start..start + row_bytes], from)
+            continue
+        }
+        let i: u64 = 0
+        while i < row_bytes {
+            let src = std.bytes.load_u32_le(from, i)
+            let a = src >> 24
+            if a == 255 {
+                std.bytes.store_u32_le_slice(mut canvas, start + i, src)
+            } else if a != 0 {
+                std.bytes.store_u32_le_slice(mut canvas, start + i, blend_pixel(src, std.bytes.load_u32_le(canvas, start + i), a))
+            }
+            i += 4
+        }
+    }
+}
+
+/// libwebp's non-premultiplied "over", with `image-webp`'s exact division by 255.
+@overflow(wrap) @inline
+priv fn blend_pixel(src: u32, dst: u32, a: u32) -> u32 {
+    let v = (dst >> 24) * (255 - a) + 0x80
+    let da = ((v >> 8) + v) >> 8
+    let out = a + da
+    let scale = (1u32 << 24) / out
+    let r = ((src & 255) * a + (dst & 255) * da) * scale >> 24
+    let g = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * da) * scale >> 24
+    let b = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * da) * scale >> 24
+    r | (g << 8) | (b << 16) | (out << 24)
+}

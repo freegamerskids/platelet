@@ -1,0 +1,495 @@
+/// Alpha-aware Lanczos3, bit-identical to `fast_image_resize` 6.1 for RGBA8: 16-bit weights, the
+/// vertical pass first, one rounding to bytes between the passes. Every four output
+/// rows run both passes before the next four start, so the intermediate stays in cache.
+namespace picture
+
+priv const EPSILON: f64 = 2.220446049250313e-16
+priv const LANCZOS_RADIUS: f64 = 3.0
+/// Transparent pixels after each intermediate row, so the horizontal pass always reads four.
+priv const ROW_PAD: u64 = 4
+
+/// The part of the source that is sampled, in source pixels.
+@derive(Copy)
+priv struct Window { left: f64, top: f64, w: f64, h: f64 }
+
+/// Weights of one axis. Output `i` reads `count[i]` samples from `start[i]`. Each two weights
+/// are stored four times over, as the vector that multiplies them, zero-padded to whole groups
+/// of four weights; those of output `i` start at `lanes[i * stride]`.
+priv struct Kernel {
+    start: Vec<u32>
+    count: Vec<u32>
+    lanes: Vec<i16>
+    stride: u64
+    precision: u32
+}
+
+/// The weight vectors of output `i`.
+@overflow(wrap) @inline
+priv fn Kernel.weights(k: Kernel, i: u64) -> [i16] { k.lanes.view_of()[i * k.stride..(i + 1) * k.stride] }
+
+/// The centered part of `src` with the aspect ratio of `dst`.
+priv fn cover_window(src: Size, dst: Size) -> Window {
+    let w = src.w.to_f64()
+    let h = src.h.to_f64()
+    let have = w / h
+    let want = dst.w.to_f64() / dst.h.to_f64()
+    let cw = w
+    let ch = h
+    if (have - want).abs() >= EPSILON {
+        if have >= want { cw = want * h } else { ch = w / want }
+    }
+    Window { left: (w - cw) * 0.5, top: (h - ch) * 0.5, w: cw, h: ch }
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let t = x * 3.141592653589793
+    t.sin() / t
+}
+
+priv fn lanczos(x: f64) -> f64 {
+    if x >= -3.0 && x < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 }
+}
+
+priv fn kernel(in_size: u32, from: f64, extent: f64, out_size: u32) -> Kernel {
+    let scale = extent / out_size.to_f64()
+    let filter_scale = std.f64.max(scale, 1.0)
+    let radius = LANCZOS_RADIUS * filter_scale
+    let recip = 1.0 / filter_scale
+    let window = radius.ceil().to_u64() * 2 + 1
+    let n = out_size.to_u64()
+    let weights: Vec<f64> = Vec.filled(window * n, 0.0)
+    let start: Vec<u32> = Vec.with_capacity(n)
+    let count: Vec<u32> = Vec.with_capacity(n)
+    let heaviest = 0.0
+    for i in 0..n {
+        let center = from + (i.to_f64() + 0.5) * scale
+        let lo = std.f64.max((center - radius).floor(), 0.0).to_u32()
+        let hi = std.f64.min((center + radius).ceil(), in_size.to_f64()).to_u32()
+        let first = lo
+        let used: u64 = 0
+        let sum = 0.0
+        for x in lo..hi {
+            let w = lanczos((x.to_f64() - (center - 0.5)) * recip)
+            if x == first && w == 0.0 {
+                first += 1
+            } else {
+                weights[i * window + used] = w
+                used += 1
+                sum += w
+            }
+        }
+        while used > 0 && weights[i * window + used - 1] == 0.0 { used -= 1 }
+        if sum != 0.0 {
+            for k in 0..used {
+                let w = weights[i * window + k] / sum
+                weights[i * window + k] = w
+                if w > heaviest { heaviest = w }
+            }
+        }
+        start.push(first)
+        count.push(used.to_u32())
+    }
+    let precision: u32 = 0
+    for p in 0..22u32 {
+        precision = p
+        if (heaviest * (1u32 << (p + 1)).to_f64()).round() >= 32768.0 { break }
+    }
+    let one = (1u32 << precision).to_f64()
+    let stride = (window + 3) / 4 * 16
+    let lanes: Vec<i16> = Vec.filled(stride * n, 0i16)
+    for i in 0..n {
+        for k in 0..count[i].to_u64() {
+            let w = (weights[i * window + k] * one).round().to_i32().to_i16()
+            for copy in 0..4u64 { lanes[i * stride + k / 2 * 8 + copy * 2 + k % 2] = w }
+        }
+    }
+    Kernel { start, count, lanes, stride, precision }
+}
+
+/// Constants that LLVM can't see through. It selects `i32x4.dot_i16x8_s` for `madd` only when
+///
+/// - both operands are sign-extensions: it must not learn that zero-extended pixels are never
+///   negative, so they are widened by a swizzle with a hidden mask;
+/// - neither extension can merge with the load it extends: [[Opaque.pair]];
+/// - the two products are added to each other first: a hidden `and` keeps the running sum out.
+///
+/// Missing any of them costs about five instructions for one, and can crash LLVM 23.
+priv struct Opaque {
+    /// Bytes 0..8 and 8..16, zero-extended.
+    low: simd<u8, 16>
+    high: simd<u8, 16>
+    /// Pixels 0 and 1, then 2 and 3, channel by channel, zero-extended.
+    first: simd<u8, 16>
+    second: simd<u8, 16>
+    ones: simd<i32, 4>
+    ones16: simd<i16, 8>
+    /// An offset that never occurs.
+    never: u64
+}
+
+/// `mask` as a vector LLVM knows nothing about.
+priv fn hidden(mask: [u8; 16]) -> simd<u8, 16> {
+    std.simd.u8x16.load(mask, 0) ^ std.simd.u8x16.splat(0u8.black_box())
+}
+
+priv fn Opaque.new() -> Opaque {
+    Opaque {
+        low: hidden([0, 16, 1, 16, 2, 16, 3, 16, 4, 16, 5, 16, 6, 16, 7, 16]),
+        high: hidden([8, 16, 9, 16, 10, 16, 11, 16, 12, 16, 13, 16, 14, 16, 15, 16]),
+        first: hidden([0, 16, 4, 16, 1, 16, 5, 16, 2, 16, 6, 16, 3, 16, 7, 16]),
+        second: hidden([8, 16, 12, 16, 9, 16, 13, 16, 10, 16, 14, 16, 11, 16, 15, 16]),
+        ones: std.simd.i32x4.splat((-1i32).black_box()),
+        ones16: std.simd.i16x8.splat((-1i16).black_box()),
+        never: std.u64.MAX.black_box(),
+    }
+}
+
+/// The vector of two weights at `at`.
+@inline(always)
+priv fn Opaque.pair(o: Opaque, weights: [i16], at: u64) -> simd<i16, 8> { std.simd.i16x8.load_slice(weights, at) & o.ones16 }
+
+/// The bytes of `v` that `mask` pairs up, times the weights in `w`, summed by pair.
+@inline(always)
+priv fn Opaque.dot(o: Opaque, v: simd<u8, 16>, mask: simd<u8, 16>, w: simd<i16, 8>) -> simd<i32, 4> {
+    std.simd.i16x8.madd(as_i16x8(std.simd.u8x16.swizzle(v, mask)), w) & o.ones
+}
+
+/// [[Opaque.dot]] without the `and`, for a loop that keeps the running sums out another way: a
+/// branch on [[Opaque.never]] between loading and adding, which could change them. That's
+/// cheaper, but takes a running sum per dot.
+@inline(always)
+priv fn Opaque.bare(o: Opaque, v: simd<u8, 16>, mask: simd<u8, 16>, w: simd<i16, 8>) -> simd<i32, 4> {
+    std.simd.i16x8.madd(as_i16x8(std.simd.u8x16.swizzle(v, mask)), w)
+}
+
+/// [[Opaque.dot]] of bytes 0..8 and 8..16.
+@inline(always)
+priv fn Opaque.dots(o: Opaque, v: simd<u8, 16>, w: simd<i16, 8>) -> (simd<i32, 4>, simd<i32, 4>) {
+    (o.dot(v, o.low, w), o.dot(v, o.high, w))
+}
+
+@inline(always)
+priv fn as_i16x8(v: simd<u8, 16>) -> simd<i16, 8> {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+@inline(always)
+priv fn clamped(v: simd<i32, 4>, shift: simd<i32, 4>) -> simd<i32, 4> {
+    std.simd.i32x4.min(std.simd.i32x4.max(v >> shift, std.simd.i32x4.splat(0)), std.simd.i32x4.splat(255))
+}
+
+/// Four sums as bytes, placed by `order`.
+@inline(always)
+priv fn pack(v: simd<i32, 4>, shift: simd<i32, 4>, order: simd<u8, 16>) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.simd.i32x4.store(clamped(v, shift), mut t, 0)
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), order)
+}
+
+@inline(always)
+priv fn pack4(v: simd<i32, 4>, shift: simd<i32, 4>) -> simd<u8, 16> {
+    pack(v, shift, std.simd.u8x16.from_array([0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]))
+}
+
+@inline(always)
+priv fn bytes_of(v: simd<i32, 4>) -> [u8; 16] {
+    let t = [0u8; 16]
+    std.simd.i32x4.store(v, mut t, 0)
+    t
+}
+
+/// Eight sums, shifted down and clamped to a byte's range. Shifted sums must fit 16 bits, which
+/// weights that add up to one and the inverse DCT's 17-bit shift both ensure.
+@inline(always)
+priv fn halves(a: simd<i32, 4>, b: simd<i32, 4>, shift: simd<i32, 4>) -> [u8; 16] {
+    let x = bytes_of(a >> shift)
+    let y = bytes_of(b >> shift)
+    let v = as_i16x8(std.simd.u8x16.from_array([x[0], x[1], x[4], x[5], x[8], x[9], x[12], x[13], y[0], y[1], y[4], y[5], y[8], y[9], y[12], y[13]]))
+    let t = [0u8; 16]
+    std.simd.i16x8.store(std.simd.i16x8.min(std.simd.i16x8.max(v, std.simd.i16x8.splat(0)), std.simd.i16x8.splat(255)), mut t, 0)
+    t
+}
+
+/// Sixteen sums as bytes.
+@inline(always)
+priv fn pack16(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>, shift: simd<i32, 4>) -> simd<u8, 16> {
+    let x = halves(a, b, shift)
+    let y = halves(c, d, shift)
+    std.simd.u8x16.from_array([x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14], y[0], y[2], y[4], y[6], y[8], y[10], y[12], y[14]])
+}
+
+/// One output row of the vertical pass: `row.len()` bytes starting `x` bytes into each source row.
+@overflow(wrap)
+priv fn blend_rows(src: [u8], stride: u64, x: u64, k: Kernel, y: u64, o: Opaque, mut row: [u8]) {
+    let half = std.simd.i32x4.splat(1i32 << (k.precision - 1).to_i32())
+    let shift = std.simd.i32x4.splat(k.precision.to_i32())
+    let weights = k.weights(y)
+    let count = k.count[y].to_u64()
+    let n = row.len()
+    let base = k.start[y].to_u64() * stride + x
+    let twos = count / 2
+    let zero = std.simd.u8x16.splat(0)
+    let at: u64 = 0
+    while at + 32 <= n {
+        let s0 = half; let s1 = half; let s2 = half; let s3 = half
+        let s4 = half; let s5 = half; let s6 = half; let s7 = half
+        let from = base + at
+        for i in 0..twos {
+            let a = src[from..from + 32]
+            let b = src[from + stride..from + stride + 32]
+            let w = o.pair(weights, i * 8)
+            let (ab0, ab1) = zip(std.simd.u8x16.load(a, 0), std.simd.u8x16.load(b, 0))
+            let (ab2, ab3) = zip(std.simd.u8x16.load(a, 16), std.simd.u8x16.load(b, 16))
+            if from == o.never {
+                s0 = shift; s1 = shift; s2 = shift; s3 = shift
+                s4 = shift; s5 = shift; s6 = shift; s7 = shift
+            }
+            s0 += o.bare(ab0, o.low, w); s1 += o.bare(ab0, o.high, w)
+            s2 += o.bare(ab1, o.low, w); s3 += o.bare(ab1, o.high, w)
+            s4 += o.bare(ab2, o.low, w); s5 += o.bare(ab2, o.high, w)
+            s6 += o.bare(ab3, o.low, w); s7 += o.bare(ab3, o.high, w)
+            from += stride * 2
+        }
+        if count % 2 == 1 {
+            let a = src[from..from + 32]
+            let w = o.pair(weights, twos * 8)
+            let (ab0, ab1) = zip(std.simd.u8x16.load(a, 0), zero)
+            let (ab2, ab3) = zip(std.simd.u8x16.load(a, 16), zero)
+            let (d0, d1) = o.dots(ab0, w)
+            let (d2, d3) = o.dots(ab1, w)
+            let (d4, d5) = o.dots(ab2, w)
+            let (d6, d7) = o.dots(ab3, w)
+            s0 += d0; s1 += d1; s2 += d2; s3 += d3
+            s4 += d4; s5 += d5; s6 += d6; s7 += d7
+        }
+        std.simd.u8x16.store(pack16(s0, s1, s2, s3, shift), mut row, at)
+        std.simd.u8x16.store(pack16(s4, s5, s6, s7, shift), mut row, at + 16)
+        at += 32
+    }
+    // Up to seven pixels, one at a time.
+    while at < n {
+        let sum = half
+        let from = base + at
+        for i in 0..twos {
+            let (ab, _) = zip(load_px(src, from), load_px(src, from + stride))
+            let (d, _) = o.dots(ab, o.pair(weights, i * 8))
+            sum += d
+            from += stride * 2
+        }
+        if count % 2 == 1 {
+            let (ab, _) = zip(load_px(src, from), zero)
+            let (d, _) = o.dots(ab, o.pair(weights, twos * 8))
+            sum += d
+        }
+        store_px(pack4(sum, shift), mut row, at)
+        at += 4
+    }
+}
+
+@inline(always)
+priv fn load_px(src: [u8], at: u64) -> simd<u8, 16> {
+    let t = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut t, 0, std.bytes.load_u32_le(src, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn store_px(v: simd<u8, 16>, mut dst: [u8], at: u64) {
+    let t = [0u8; 16]
+    std.simd.u8x16.store(v, mut t, 0)
+    std.bytes.store_u32_le_slice(mut dst, at, std.bytes.load_u32_le(t, 0))
+}
+
+/// The bytes of `a` and `b` alternating.
+@inline(always)
+priv fn zip(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let x = std.simd.u8x16.to_array(a)
+    let y = std.simd.u8x16.to_array(b)
+    (
+        std.simd.u8x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]]),
+        std.simd.u8x16.from_array([x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]]),
+    )
+}
+
+/// The horizontal pass over four rows of `lines`, each `line` bytes and padded with [[ROW_PAD]]
+/// pixels, into the four rows of `dst`.
+@overflow(wrap)
+priv fn blend_columns(lines: [u8], line: u64, x_first: u32, k: Kernel, o: Opaque, mut dst: [u8]) {
+    let half = std.simd.i32x4.splat(1i32 << (k.precision - 1).to_i32())
+    let shift = std.simd.i32x4.splat(k.precision.to_i32())
+    let starts = k.start.view_of()
+    let counts = k.count.view_of()
+    let r0 = lines[0..line]
+    let r1 = lines[line..line * 2]
+    let r2 = lines[line * 2..line * 3]
+    let r3 = lines[line * 3..line * 4]
+    let row = dst.len() / 4
+    for x in 0..row / 4 {
+        let groups = (counts[x].to_u64() + 3) / 4
+        let weights = k.weights(x)[0..groups * 16]
+        let at = (starts[x] - x_first).to_u64() * 4
+        let s0 = half
+        let s1 = half
+        let s2 = half
+        let s3 = half
+        for g in 0..groups {
+            let p0 = std.simd.u8x16.load(r0, at)
+            let p1 = std.simd.u8x16.load(r1, at)
+            let p2 = std.simd.u8x16.load(r2, at)
+            let p3 = std.simd.u8x16.load(r3, at)
+            let w0 = o.pair(weights, g * 16)
+            let w1 = o.pair(weights, g * 16 + 8)
+            let (a0, b0) = (o.dot(p0, o.first, w0), o.dot(p0, o.second, w1))
+            let (a1, b1) = (o.dot(p1, o.first, w0), o.dot(p1, o.second, w1))
+            let (a2, b2) = (o.dot(p2, o.first, w0), o.dot(p2, o.second, w1))
+            let (a3, b3) = (o.dot(p3, o.first, w0), o.dot(p3, o.second, w1))
+            s0 += a0; s1 += a1; s2 += a2; s3 += a3
+            s0 += b0; s1 += b1; s2 += b2; s3 += b3
+            at += 16
+        }
+        let t = [0u8; 16]
+        std.simd.u8x16.store(pack16(s0, s1, s2, s3, shift), mut t, 0)
+        std.bytes.store_u32_le_slice(mut dst, x * 4, std.bytes.load_u32_le(t, 0))
+        std.bytes.store_u32_le_slice(mut dst, row + x * 4, std.bytes.load_u32_le(t, 4))
+        std.bytes.store_u32_le_slice(mut dst, row * 2 + x * 4, std.bytes.load_u32_le(t, 8))
+        std.bytes.store_u32_le_slice(mut dst, row * 3 + x * 4, std.bytes.load_u32_le(t, 12))
+    }
+}
+
+/// True when every alpha byte is 255.
+pub fn all_opaque(pixels: [u8]) -> bool {
+    let n = pixels.len()
+    let at: u64 = 0
+    while at + 4096 <= n {
+        let all = std.simd.u8x16.splat(255)
+        for i in 0..256u64 { all = all & std.simd.u8x16.load(pixels, at + i * 16) }
+        let a = std.simd.u8x16.to_array(all)
+        if a[3] & a[7] & a[11] & a[15] != 255 { return false }
+        at += 4096
+    }
+    while at < n {
+        if pixels[at + 3] != 255 { return false }
+        at += 4
+    }
+    true
+}
+
+/// Multiplies color by alpha, rounding to nearest.
+@overflow(wrap)
+pub fn premultiply(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        let p = std.bytes.load_u32_le(pixels, i * 4)
+        let a = p >> 24
+        let rb = (p & 0x00ff_00ff) * a + 0x0080_0080
+        let g = ((p >> 8) & 0xff) * a + 0x80
+        let rb8 = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+        let g8 = ((g + (g >> 8)) >> 8) & 0xff
+        std.bytes.store_u32_le_slice(mut pixels, i * 4, rb8 | (g8 << 8) | (p & 0xff00_0000))
+    }
+}
+
+@overflow(wrap)
+priv fn unpremultiply(mut pixels: [u8]) {
+    let factors = [0u32; 256]
+    for a in 1..256u32 { factors[a] = (65280u32 * 2 / a + 1) >> 1 }
+    for i in 0..pixels.len() / 4 {
+        let p = std.bytes.load_u32_le(pixels, i * 4)
+        let a = p >> 24
+        if a != 255 {
+            let f = factors[a]
+            let r = std.num.min<u32>(((p & 0xff) * f + 128) >> 8, 255)
+            let g = std.num.min<u32>((((p >> 8) & 0xff) * f + 128) >> 8, 255)
+            let b = std.num.min<u32>((((p >> 16) & 0xff) * f + 128) >> 8, 255)
+            std.bytes.store_u32_le_slice(mut pixels, i * 4, r | (g << 8) | (b << 16) | (a << 24))
+        }
+    }
+}
+
+priv fn needs_pass(from: f64, extent: f64, out: u32) -> bool {
+    out.to_f64() != extent || from != from.round()
+}
+
+/// Lanczos3 from one size to exactly another, reusable for every frame of an animation.
+pub struct Resampler {
+    priv from: Size
+    priv size: Size
+    priv crop: bool
+    /// First sampled column and row, when that axis is only copied.
+    priv left: u64
+    priv top: u64
+    /// Weights for each axis that is resampled.
+    priv across: Option<Kernel>
+    priv down: Option<Kernel>
+    priv lines: Vec<u8>
+}
+
+/// With `crop`, samples the centered part of the source that has the output's aspect ratio.
+pub fn Resampler.new(from: Size, size: Size, crop: bool) -> Resampler {
+    let win = if crop { cover_window(from, size) } else { Window { left: 0.0, top: 0.0, w: from.w.to_f64(), h: from.h.to_f64() } }
+    let across: Option<Kernel> = if needs_pass(win.left, win.w, size.w) { .Some(kernel(from.w, win.left, win.w, size.w)) } else { .None }
+    // Covers and avatars are square, and then both axes have the same weights.
+    let same = from.w == from.h && size.w == size.h && win.left == win.top && win.w == win.h
+    let down: Option<Kernel> = if !needs_pass(win.top, win.h, size.h) { .None }
+    else if same { across.clone() }
+    else { .Some(kernel(from.h, win.top, win.h, size.h)) }
+    Resampler { from, size, crop, left: win.left.to_u64(), top: win.top.to_u64(), across, down, lines: [] }
+}
+
+/// Whether this is the resampler that [[Resampler.new]] would make.
+pub fn Resampler.fits(r: Resampler, from: Size, size: Size, crop: bool) -> bool { r.from == from && r.size == size && r.crop == crop }
+
+/// True when [[Resampler.draw]] only copies pixels, which must then not be premultiplied.
+pub fn Resampler.copies(r: Resampler) -> bool { r.across is .None && r.down is .None }
+
+/// Writes the output size's RGBA pixels to `dst`. `src` holds premultiplied pixels unless it is
+/// `opaque` or [[Resampler.copies]] them.
+pub fn Resampler.draw(mut r: Resampler, src: [u8], mut dst: [u8], opaque: bool) {
+    let o = Opaque.new()
+    let stride = r.from.w.to_u64() * 4
+    let height = r.size.h.to_u64()
+    let out = r.size.w.to_u64() * 4
+    if r.across is .Some(kx) {
+        let last = r.size.w.to_u64() - 1
+        let x_first = kx.start[0]
+        let used = (kx.start[last] + kx.count[last] - x_first).to_u64() * 4
+        let line = used + ROW_PAD * 4
+        r.lines.resize_u8(line * 4, 0)
+        // The last band repeats earlier rows if the height isn't a multiple of four.
+        let spare: Vec<u8> = Vec.filled(if height < 4 { out * 4 } else { 0 }, 0u8)
+        let y: u64 = 0
+        while y < height {
+            let band = if height < 4 { 0 } else { std.num.min<u64>(y, height - 4) }
+            for i in 0..4u64 {
+                let from = std.num.min<u64>(band + i, height - 1)
+                let mid = r.lines.slice_mut(i * line, i * line + used)
+                if r.down is .Some(ky) {
+                    blend_rows(src, stride, x_first.to_u64() * 4, ky, from, o, mut mid)
+                } else {
+                    let at = (r.top + from) * stride + x_first.to_u64() * 4
+                    let _ = std.slice.copy_bytes(mut mid, src[at..at + used])
+                }
+            }
+            if height < 4 {
+                let all = spare.view_of_mut()
+                blend_columns(r.lines.view_of(), line, x_first, kx, o, mut all)
+                let _ = std.slice.copy_bytes(mut dst, spare.view_of()[0..out * height])
+            } else {
+                blend_columns(r.lines.view_of(), line, x_first, kx, o, mut dst[band * out..(band + 4) * out])
+            }
+            y += 4
+        }
+    } else {
+        for y in 0..height {
+            if r.down is .Some(ky) {
+                blend_rows(src, stride, r.left * 4, ky, y, o, mut dst[y * out..(y + 1) * out])
+            } else {
+                let at = (r.top + y) * stride + r.left * 4
+                let _ = std.slice.copy_bytes(mut dst[y * out..(y + 1) * out], src[at..at + out])
+            }
+        }
+    }
+    if !opaque && !r.copies() { unpremultiply(mut dst) }
+}

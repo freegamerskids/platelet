@@ -1,0 +1,91 @@
+namespace platelet
+
+/// A file of the repository; tests run in its root or in this folder.
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "fixtures/$name"
+    if !std.sys.Fs.exists(path)? { path = "../../$path" }
+    std.sys.Fs.read(path)?
+}
+
+priv fn renderer() -> Renderer needs { std.sys.Fs } fails { std.sys.IoError, font.Error } {
+    let r = Renderer.new()
+    r.add_font("Inter", fixture("fonts/inter-latin-wght-normal.woff2")?)?
+    r.add_font("Inter", fixture("fonts/inter-latin-ext-wght-normal.woff2")?)?
+    r.add_font("Anybody", fixture("fonts/anybody-latin-wght-normal.woff2")?)?
+    r.set_sheet(fixture("cards/cards.css")?)
+    r
+}
+
+/// `scripts/fixtures.mjs` measures each element with getBoundingClientRect at 100% zoom.
+test "every box of the cards is where Chromium puts it" {
+    provide { std.sys.SystemFs } {
+        let r = renderer()?
+        for (name, w, h) in [("home", 1200.0f32, 630.0f32), ("profile", 1200.0, 630.0), ("catalog", 1200.0, 630.0), ("mood", 1200.0, 630.0), ("list-embed", 400.0, 360.0), ("now-embed", 400.0, 120.0)] {
+            let tree = css.Tree.read(fixture("cards/$name.tree")?)?
+            let viewport = base.Size { w, h }
+            let styles = r.sheet.compute(tree, viewport)
+            let images: Vec<base.Size> = []
+            for n in tree.nodes {
+                let side: f32 = if n.kind == .Element && n.src.end > n.src.start { 640.0 } else { 0.0 }
+                images.push(base.Size { w: side, h: side })
+            }
+            let laid = layout.layout(tree, styles, images.view_of(), r.fonts, viewport)
+            let want: Vec<f32> = []
+            let measurements = std.text.from_utf8(fixture("chromium/$name.boxes")?)?
+            for line in measurements.trim().lines() {
+                for value in line.split(" ") { want.push(std.num.parse_f64(value)?.to_f32()) }
+            }
+            let element: u64 = 0
+            let matches = true
+            let compared: u64 = 0
+            for i in 0..tree.nodes.len() {
+                if tree.nodes[i].kind == .Text { continue }
+                let at = element * 4
+                element += 1
+                let b = laid.boxes[i]
+                // Inline elements have no box here.
+                if b.w == 0.0 && b.h == 0.0 && styles.of[i].display == .Inline { continue }
+                compared += 1
+                for (have, chromium) in [(b.x, want[at]), (b.y, want[at + 1]), (b.w, want[at + 2]), (b.h, want[at + 3])] {
+                    if !((have - chromium).abs() <= 0.75) {
+                        dbg("$name $i: have $have, chromium $chromium")
+                        matches = false
+                    }
+                }
+            }
+            assert element * 4 == want.len() && compared * 10 >= element * 8 && matches
+        }
+    }
+}
+
+test "a card is drawn, and drawn alike with warm caches" {
+    provide { std.sys.SystemFs } {
+        let r = renderer()?
+        let tree = fixture("cards/catalog.tree")?
+        r.add_image(b"https://x/cover0.jpg", fixture("images/cover0.jpg")?)
+        r.render(tree, 1200, 630, 1.0, .Raw)?
+        let first = r.output.clone()
+        assert first.len() == 1200 * 630 * 4
+        // The ground, and a pixel of the cover.
+        assert first.view_of()[0..4].eq(b"\x17\x13\x0f\xff")
+        let cover = (300u64 * 1200 + 200) * 4
+        assert !first.view_of()[cover..cover + 4].eq(b"\x17\x13\x0f\xff")
+        r.render(tree, 1200, 630, 1.0, .Raw)?
+        assert r.output.view_of().eq(first.view_of())
+        r.render(tree, 1200, 630, 1.0, .Png)?
+        assert r.output.view_of()[0..8].eq(b"\x89PNG\x0d\x0a\x1a\x0a")
+    }
+}
+
+test "what can't be drawn is refused" {
+    provide { std.sys.SystemFs } {
+        let r = renderer()?
+        let tree = fixture("cards/home.tree")?
+        assert (try r.render(tree, 0, 630, 1.0, .Png)) is .Err(.TooLarge)
+        assert (try r.render(tree, 100000, 100000, 1.0, .Png)) is .Err(.TooLarge)
+        assert (try r.render(b"PLT1", 10, 10, 1.0, .Png)) is .Err(.BadTree)
+        // An image that can't be read is left out.
+        r.add_image(b"https://x/cover0.jpg", b"not a picture")
+        r.render(fixture("cards/catalog.tree")?, 1200, 630, 1.0, .Png)?
+    }
+}

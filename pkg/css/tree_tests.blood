@@ -1,0 +1,52 @@
+namespace css
+
+test "a tree is read back as it was sent" {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div#top.a.b", "color:red")
+    let _ = put_words(mut d, root, "héllo")
+    let wire = wire_of(d)
+    let tree = Tree.read(wire)?
+    assert tree.nodes.len() == 2
+    assert tree.nodes[0].kind == Kind.Element && tree.nodes[0].parent == ROOT
+    assert tree.of(tree.nodes[0].tag).eq(b"div")
+    assert tree.of(tree.nodes[0].id).eq(b"top")
+    assert tree.of(tree.nodes[0].class).eq(b"a b")
+    assert tree.of(tree.nodes[0].style).eq(b"color:red")
+    assert tree.nodes[1].kind == Kind.Text && tree.nodes[1].parent == 0
+    assert tree.of(tree.nodes[1].text).eq(b"h\xc3\xa9llo")
+    assert tree.of(tree.nodes[1].src).len() == 0
+}
+
+/// The wire of a root, a child and a text, with one u32 replaced.
+priv fn broken(at: u64, v: u32) -> bool {
+    let d = new_doc()
+    let root = put(mut d, ROOT, "div", "")
+    let child = put(mut d, root, "p", "")
+    let _ = put_words(mut d, child, "x")
+    let wire = wire_of(d)
+    for k in 0..4u64 { wire[at * 4 + k] = (v >> (k * 8).to_u32()).to_u8() }
+    (try Tree.read(wire)) is .Err(_)
+}
+
+test "every malformed field is refused" {
+    // Header: magic, node count, byte count. Node 0 starts at u32 3, node 1 at 15, node 2 at 27.
+    assert !broken(1, 3)
+    assert broken(0, 0x3154_4C51)
+    assert broken(1, 0) && broken(1, 2) && broken(1, 4) && broken(1, std.u32.MAX)
+    assert broken(2, 0) && broken(2, std.u32.MAX)
+    assert broken(3, 2)
+    // The root has no parent, the others have an earlier element.
+    assert broken(4, 0) && broken(16, 1) && broken(16, 2) && broken(16, ROOT) && broken(28, 2)
+    // Text can't have children.
+    assert broken(15, 1)
+    assert broken(5, 6) && broken(6, 6) && broken(5, std.u32.MAX) && broken(6, std.u32.MAX)
+    assert (try Tree.read(b"")) is .Err(_)
+    assert (try Tree.read(b"PLT1")) is .Err(_)
+}
+
+test "more nodes than the limit are refused" {
+    let wire: Vec<u8> = b"PLT1"
+    push_u32(mut wire, MAX_NODES + 1)
+    push_u32(mut wire, 0)
+    assert (try Tree.read(wire)) is .Err(_)
+}

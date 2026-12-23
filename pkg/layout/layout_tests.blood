@@ -1,0 +1,841 @@
+namespace layout
+
+// Expected boxes are Chrome 160's (`getBoundingClientRect`), with the root in an 800 x 600 container and
+// `* { box-sizing: border-box }`.
+
+/// A node `depth` levels down. `kind` is a tag, or empty for text, which is then in `style`.
+priv struct Entry { depth: u32, tag: str, style: str, natural: base.Size, want: Option<[f32; 4]> }
+
+priv const NO_SIZE: base.Size = base.Size { w: 0.0, h: 0.0 }
+
+priv fn el(depth: u32, style: str, want: [f32; 4]) -> Entry { Entry { depth, tag: "div", style: style.clone(), natural: NO_SIZE, want: .Some(want) } }
+priv fn image(depth: u32, style: str, w: f32, h: f32, want: [f32; 4]) -> Entry {
+    Entry { depth, tag: "img", style: style.clone(), natural: base.Size { w, h }, want: .Some(want) }
+}
+/// Inline elements have no box.
+priv fn inline(depth: u32, style: str) -> Entry { Entry { depth, tag: "span", style: style.clone(), natural: NO_SIZE, want: .None } }
+priv fn words(depth: u32, text: str) -> Entry { Entry { depth, tag: "", style: text.clone(), natural: NO_SIZE, want: .None } }
+priv fn line_break(depth: u32) -> Entry { Entry { depth, tag: "br", style: "", natural: NO_SIZE, want: .None } }
+
+priv fn append_text(mut bytes: Vec<u8>, s: str) -> css.Slice {
+    let start = bytes.len().to_u32()
+    bytes.push_bytes(s)
+    css.Slice { start, end: bytes.len().to_u32() }
+}
+
+priv fn lay_out(entries: [Entry], fonts: text.Fonts) -> Layout {
+    let tree = css.Tree { nodes: [], bytes: [] }
+    let images: Vec<base.Size> = []
+    let path: Vec<u32> = []
+    let none = css.Slice { start: 0, end: 0 }
+    for e in entries {
+        path.truncate(e.depth.to_u64())
+        let is_text = e.tag.is_empty()
+        let content = append_text(mut tree.bytes, e.style)
+        tree.nodes.push(css.Node {
+            kind: if is_text { .Text } else { .Element }, parent: if e.depth == 0 { std.u32.MAX } else { path[e.depth.to_u64() - 1] }
+            tag: append_text(mut tree.bytes, e.tag), id: none, class: none, src: none
+            style: if is_text { none } else { content }, text: if is_text { content } else { none }
+        })
+        path.push(tree.nodes.len().to_u32() - 1)
+        images.push(e.natural)
+    }
+    let view = base.Size { w: 800.0, h: 600.0 }
+    let styles = css.Sheet.parse(b"*{box-sizing:border-box}").compute(tree, view)
+    layout(tree, styles, images.view_of(), fonts, view)
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.06 }
+
+priv fn check(entries: Vec<Entry>, fonts: text.Fonts) needs { std.test.Asserts } {
+    let got = lay_out(entries.view_of(), fonts)
+    for i in 0..entries.len() {
+        let .Some(w) = entries[i].want else { continue }
+        let b = got.boxes[i]
+        if !(near(b.x, w[0]) && near(b.y, w[1]) && near(b.w, w[2]) && near(b.h, w[3])) {
+            std.test.fail_msg("node $i is at ${b.x}, ${b.y} with size ${b.w} x ${b.h}, not ${w[0]}, ${w[1]}, ${w[2]} x ${w[3]}")
+        }
+    }
+}
+
+priv fn fonts() -> text.Fonts needs { std.sys.Fs } fails { std.sys.IoError, font.Error } {
+    let path = "fixtures/fonts/inter-latin-wght-normal.ttf"
+    // The tests run in this folder or in the workspace's.
+    if !std.sys.Fs.exists(path)? { path = "../../$path" }
+    let f = text.Fonts.new()
+    f.add("Inter", font.Font.open(std.sys.Fs.read(path)?)?)
+    f
+}
+
+test "a block fills its parent and stacks children" {
+    check([
+        el(0, "width:300px;padding:10px;border:2px solid", [0.0, 0.0, 300.0, 74.0]),
+        el(1, "height:20px", [12.0, 12.0, 276.0, 20.0]),
+        el(1, "height:30px;margin:0 5px", [17.0, 32.0, 266.0, 30.0]),
+    ], text.Fonts.new())
+}
+
+test "content-box adds padding and border" {
+    check([
+        el(0, "width:400px", [0.0, 0.0, 400.0, 32.0]),
+        el(1, "box-sizing:content-box;width:100px;height:20px;padding:5px 10px;border:1px solid", [0.0, 0.0, 122.0, 32.0]),
+    ], text.Fonts.new())
+}
+
+test "margins of siblings, parents and first and last children collapse" {
+    check([
+        el(0, "", [0.0, 0.0, 800.0, 80.0]),
+        el(1, "height:10px;margin-bottom:20px", [0.0, 0.0, 800.0, 10.0]),
+        el(1, "margin-top:30px", [0.0, 50.0, 800.0, 10.0]),
+        el(2, "height:10px;margin:40px 0 15px", [0.0, 50.0, 800.0, 10.0]),
+        el(1, "margin:5px 0", [0.0, 75.0, 800.0, 0.0]),
+        el(1, "height:10px;margin-top:-5px", [0.0, 70.0, 800.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "padding, clipping and flex containers keep margins in" {
+    check([
+        el(0, "", [0.0, 0.0, 800.0, 91.0]),
+        el(1, "padding-top:1px", [0.0, 0.0, 800.0, 21.0]),
+        el(2, "height:10px;margin:10px 0", [0.0, 11.0, 800.0, 10.0]),
+        el(1, "overflow:hidden", [0.0, 31.0, 800.0, 30.0]),
+        el(2, "height:10px;margin:10px 0", [0.0, 41.0, 800.0, 10.0]),
+        el(1, "display:flex", [0.0, 61.0, 800.0, 30.0]),
+        el(2, "height:10px;margin:10px 0", [0.0, 71.0, 0.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "auto margins center a block" {
+    check([
+        el(0, "width:500px", [0.0, 0.0, 500.0, 30.0]),
+        el(1, "width:200px;height:10px;margin:0 auto", [150.0, 0.0, 200.0, 10.0]),
+        el(1, "width:200px;height:10px;margin-left:auto", [300.0, 10.0, 200.0, 10.0]),
+        el(1, "width:600px;height:10px;margin:0 auto", [0.0, 20.0, 600.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "min and max sizes, the first winning" {
+    check([
+        el(0, "width:500px", [0.0, 0.0, 500.0, 40.0]),
+        el(1, "max-width:200px;height:50px;max-height:20px", [0.0, 0.0, 200.0, 20.0]),
+        el(1, "width:10%;min-width:80px;min-height:15px", [0.0, 20.0, 80.0, 15.0]),
+        el(1, "min-width:300px;max-width:100px;height:5px", [0.0, 35.0, 300.0, 5.0]),
+    ], text.Fonts.new())
+}
+
+test "percentages need a definite height" {
+    check([
+        el(0, "width:200px;height:100px", [0.0, 0.0, 200.0, 100.0]),
+        el(1, "height:50%", [0.0, 0.0, 200.0, 50.0]),
+        el(2, "height:50%", [0.0, 0.0, 200.0, 25.0]),
+        el(1, "", [0.0, 50.0, 200.0, 7.0]),
+        el(2, "height:50%", [0.0, 50.0, 200.0, 7.0]),
+        el(3, "height:7px", [0.0, 50.0, 200.0, 7.0]),
+        el(1, "width:50%;height:10px;margin-left:10%;padding-left:25%", [20.0, 57.0, 100.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "aspect-ratio gives the other size" {
+    check([
+        el(0, "width:320px", [0.0, 0.0, 320.0, 290.0]),
+        el(1, "aspect-ratio:16/9", [0.0, 0.0, 320.0, 180.0]),
+        el(1, "aspect-ratio:2;height:50px", [0.0, 180.0, 100.0, 50.0]),
+        el(1, "aspect-ratio:4;width:100px", [0.0, 230.0, 100.0, 60.0]),
+        el(2, "height:60px", [0.0, 230.0, 100.0, 60.0]),
+    ], text.Fonts.new())
+}
+
+test "images take their natural size, or one size and the ratio" {
+    check([
+        el(0, "width:500px", [0.0, 0.0, 500.0, 460.0]),
+        image(1, "display:block", 80.0, 40.0, [0.0, 0.0, 80.0, 40.0]),
+        image(1, "display:block;width:200px", 80.0, 40.0, [0.0, 40.0, 200.0, 100.0]),
+        image(1, "display:block;height:20px;margin:0 auto", 80.0, 40.0, [230.0, 140.0, 40.0, 20.0]),
+        image(1, "display:block;width:30px;height:30px", 80.0, 40.0, [0.0, 160.0, 30.0, 30.0]),
+        image(1, "display:block;max-width:40px", 80.0, 40.0, [0.0, 190.0, 40.0, 20.0]),
+        image(1, "display:block;width:100%", 80.0, 40.0, [0.0, 210.0, 500.0, 250.0]),
+    ], text.Fonts.new())
+}
+
+test "an image and text column" {
+    check([
+        el(0, "display:flex;width:600px;height:200px;padding:20px;gap:16px", [0.0, 0.0, 600.0, 200.0]),
+        image(1, "width:160px;height:160px;flex-shrink:0", 640.0, 640.0, [20.0, 20.0, 160.0, 160.0]),
+        el(1, "flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center", [196.0, 20.0, 384.0, 160.0]),
+        el(2, "height:40px;width:900px", [196.0, 70.0, 900.0, 40.0]),
+        el(2, "height:20px", [196.0, 110.0, 384.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "a wide child widens a column without min-width 0" {
+    check([
+        el(0, "display:flex;width:600px", [0.0, 0.0, 600.0, 10.0]),
+        el(1, "width:160px;height:10px", [0.0, 0.0, 100.0, 10.0]),
+        el(1, "flex:1", [100.0, 0.0, 500.0, 10.0]),
+        el(2, "width:500px;height:10px", [100.0, 0.0, 500.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "space-between" {
+    check([
+        el(0, "display:flex;justify-content:space-between;width:400px", [0.0, 0.0, 400.0, 10.0]),
+        el(1, "width:50px;height:10px", [0.0, 0.0, 50.0, 10.0]),
+        el(1, "width:70px;height:10px", [175.0, 0.0, 70.0, 10.0]),
+        el(1, "width:30px;height:10px", [370.0, 0.0, 30.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "space-around and space-evenly" {
+    check([
+        el(0, "width:400px", [0.0, 0.0, 400.0, 20.0]),
+        el(1, "display:flex;justify-content:space-around", [0.0, 0.0, 400.0, 10.0]),
+        el(2, "width:50px;height:10px", [75.0, 0.0, 50.0, 10.0]),
+        el(2, "width:50px;height:10px", [275.0, 0.0, 50.0, 10.0]),
+        el(1, "display:flex;justify-content:space-evenly", [0.0, 10.0, 400.0, 10.0]),
+        el(2, "width:50px;height:10px", [100.0, 10.0, 50.0, 10.0]),
+        el(2, "width:50px;height:10px", [250.0, 10.0, 50.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "overflowing lines fall back from space-around to the start, but center overflows both sides" {
+    check([
+        el(0, "width:100px", [0.0, 0.0, 100.0, 20.0]),
+        el(1, "display:flex;justify-content:space-around", [0.0, 0.0, 100.0, 10.0]),
+        el(2, "flex:none;width:80px;height:10px", [0.0, 0.0, 80.0, 10.0]),
+        el(2, "flex:none;width:80px;height:10px", [80.0, 0.0, 80.0, 10.0]),
+        el(1, "display:flex;justify-content:center", [0.0, 10.0, 100.0, 10.0]),
+        el(2, "flex:none;width:80px;height:10px", [-30.0, 10.0, 80.0, 10.0]),
+        el(2, "flex:none;width:80px;height:10px", [50.0, 10.0, 80.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "align-items and align-self" {
+    check([
+        el(0, "display:flex;align-items:flex-end;width:300px;height:100px", [0.0, 0.0, 300.0, 100.0]),
+        el(1, "width:20px;height:30px", [0.0, 70.0, 20.0, 30.0]),
+        el(1, "width:20px;height:30px;align-self:center", [20.0, 35.0, 20.0, 30.0]),
+        el(1, "width:20px;align-self:stretch", [40.0, 0.0, 20.0, 100.0]),
+        el(1, "width:20px;height:30px;align-self:flex-start", [60.0, 0.0, 20.0, 30.0]),
+    ], text.Fonts.new())
+}
+
+test "stretch respects limits and gives percentages a height" {
+    check([
+        el(0, "display:flex;width:300px", [0.0, 0.0, 300.0, 80.0]),
+        el(1, "width:20px;height:80px", [0.0, 0.0, 20.0, 80.0]),
+        el(1, "width:40px", [20.0, 0.0, 40.0, 80.0]),
+        el(2, "height:50%", [20.0, 0.0, 40.0, 40.0]),
+        el(1, "width:20px;max-height:30px", [60.0, 0.0, 20.0, 30.0]),
+    ], text.Fonts.new())
+}
+
+test "growing by factor, stopped by a maximum" {
+    check([
+        el(0, "display:flex;width:600px", [0.0, 0.0, 600.0, 10.0]),
+        el(1, "flex:1;max-width:100px;height:10px", [0.0, 0.0, 100.0, 10.0]),
+        el(1, "flex:2", [100.0, 0.0, 200.0, 10.0]),
+        el(1, "flex:3", [300.0, 0.0, 300.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "factors below one leave space" {
+    check([
+        el(0, "display:flex;width:600px", [0.0, 0.0, 600.0, 10.0]),
+        el(1, "flex-grow:.25;height:10px", [0.0, 0.0, 150.0, 10.0]),
+        el(1, "flex-grow:.5", [150.0, 0.0, 300.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "shrinking by size and factor, stopped by a minimum" {
+    check([
+        el(0, "display:flex;width:300px", [0.0, 0.0, 300.0, 10.0]),
+        el(1, "width:200px;height:10px", [0.0, 0.0, 116.67, 10.0]),
+        el(1, "width:200px;flex-shrink:2", [116.67, 0.0, 33.33, 10.0]),
+        el(1, "width:200px;min-width:150px", [150.0, 0.0, 150.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "padding doesn't shrink" {
+    check([
+        el(0, "display:flex;width:100px", [0.0, 0.0, 100.0, 10.0]),
+        el(1, "width:100px;padding:0 40px;height:10px", [0.0, 0.0, 83.33, 10.0]),
+        el(1, "width:100px", [83.33, 0.0, 16.67, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "flex-basis beats width, percent basis" {
+    check([
+        el(0, "display:flex;width:400px", [0.0, 0.0, 400.0, 10.0]),
+        el(1, "flex:0 0 50%;width:10px;height:10px", [0.0, 0.0, 200.0, 10.0]),
+        el(1, "flex-basis:40px;width:100px", [200.0, 0.0, 40.0, 10.0]),
+        el(1, "flex:1 1 0", [240.0, 0.0, 160.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "auto margins take the free space" {
+    check([
+        el(0, "display:flex;width:400px;height:100px", [0.0, 0.0, 400.0, 100.0]),
+        el(1, "width:50px;height:20px;margin-right:auto", [0.0, 0.0, 50.0, 20.0]),
+        el(1, "width:50px;height:20px;margin:auto 0", [175.0, 40.0, 50.0, 20.0]),
+        el(1, "width:50px;height:20px;margin-left:auto;margin-top:auto", [350.0, 80.0, 50.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "order and reverse directions" {
+    check([
+        el(0, "width:200px", [0.0, 0.0, 200.0, 110.0]),
+        el(1, "display:flex;flex-direction:row-reverse", [0.0, 0.0, 200.0, 10.0]),
+        el(2, "width:20px;height:10px", [150.0, 0.0, 20.0, 10.0]),
+        el(2, "width:30px;height:10px;order:-1", [170.0, 0.0, 30.0, 10.0]),
+        el(1, "display:flex;flex-direction:column-reverse;height:100px", [0.0, 10.0, 200.0, 100.0]),
+        el(2, "height:20px", [0.0, 90.0, 200.0, 20.0]),
+        el(2, "height:30px;margin-bottom:5px", [0.0, 55.0, 200.0, 30.0]),
+    ], text.Fonts.new())
+}
+
+test "wrapped lines with gaps" {
+    check([
+        el(0, "display:flex;flex-wrap:wrap;gap:10px 20px;width:200px", [0.0, 0.0, 200.0, 70.0]),
+        el(1, "width:90px;height:20px", [0.0, 0.0, 90.0, 20.0]),
+        el(1, "width:90px;height:40px", [110.0, 0.0, 90.0, 40.0]),
+        el(1, "width:90px;height:20px", [0.0, 50.0, 90.0, 20.0]),
+        el(1, "width:90px", [110.0, 50.0, 90.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "lines stretch, or go where align-content says" {
+    check([
+        el(0, "width:100px", [0.0, 0.0, 100.0, 250.0]),
+        el(1, "display:flex;flex-wrap:wrap;height:100px", [0.0, 0.0, 100.0, 100.0]),
+        el(2, "width:60px", [0.0, 0.0, 60.0, 50.0]),
+        el(2, "width:60px", [0.0, 50.0, 60.0, 50.0]),
+        el(1, "display:flex;flex-wrap:wrap;height:100px;align-content:space-between", [0.0, 100.0, 100.0, 100.0]),
+        el(2, "width:60px;height:10px", [0.0, 100.0, 60.0, 10.0]),
+        el(2, "width:60px;height:10px", [0.0, 145.0, 60.0, 10.0]),
+        el(2, "width:60px;height:10px", [0.0, 190.0, 60.0, 10.0]),
+        el(1, "display:flex;flex-wrap:wrap-reverse;height:50px", [0.0, 200.0, 100.0, 50.0]),
+        el(2, "width:60px;height:10px", [0.0, 240.0, 60.0, 10.0]),
+        el(2, "width:60px;height:10px", [0.0, 215.0, 60.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "three thirds fit on one line" {
+    check([
+        el(0, "display:flex;flex-wrap:wrap;width:100px", [0.0, 0.0, 100.0, 10.0]),
+        el(1, "width:33.3333%;height:10px", [0.0, 0.0, 33.33, 10.0]),
+        el(1, "width:33.3333%;height:10px", [33.33, 0.0, 33.33, 10.0]),
+        el(1, "width:33.3333%;height:10px", [66.66, 0.0, 33.33, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "columns grow, and shrink to the content" {
+    check([
+        el(0, "width:200px", [0.0, 0.0, 200.0, 300.0]),
+        el(1, "display:flex;flex-direction:column;height:200px;gap:10px", [0.0, 0.0, 200.0, 200.0]),
+        el(2, "height:40px", [0.0, 0.0, 200.0, 40.0]),
+        el(2, "flex:1", [0.0, 50.0, 200.0, 150.0]),
+        el(3, "height:50%", [0.0, 50.0, 200.0, 75.0]),
+        el(1, "display:flex;flex-direction:column;height:100px", [0.0, 200.0, 200.0, 100.0]),
+        el(2, "height:80px", [0.0, 200.0, 200.0, 70.0]),
+        el(3, "height:70px", [0.0, 200.0, 200.0, 70.0]),
+        el(2, "height:80px", [0.0, 270.0, 200.0, 30.0]),
+        el(3, "height:20px", [0.0, 270.0, 200.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "a column too long shrinks what is clipped" {
+    check([
+        el(0, "display:flex;flex-direction:column;width:300px;height:200px;overflow:hidden", [0.0, 0.0, 300.0, 200.0]),
+        el(1, "height:50px;flex-shrink:0", [0.0, 0.0, 300.0, 50.0]),
+        el(1, "overflow:hidden", [0.0, 50.0, 300.0, 110.0]),
+        el(2, "height:300px", [0.0, 50.0, 300.0, 300.0]),
+        el(1, "height:40px;flex-shrink:0", [0.0, 160.0, 300.0, 40.0]),
+    ], text.Fonts.new())
+}
+
+test "columns align sideways" {
+    check([
+        el(0, "display:flex;flex-direction:column;width:200px;align-items:center", [0.0, 0.0, 200.0, 30.0]),
+        el(1, "width:50px;height:10px", [75.0, 0.0, 50.0, 10.0]),
+        el(1, "height:10px;align-self:stretch", [0.0, 10.0, 200.0, 10.0]),
+        el(1, "height:10px;align-self:flex-end", [130.0, 20.0, 70.0, 10.0]),
+        el(2, "width:70px", [130.0, 20.0, 70.0, 0.0]),
+    ], text.Fonts.new())
+}
+
+test "a column in an auto height takes min-height" {
+    check([
+        el(0, "display:flex;flex-direction:column;width:100px;min-height:100px", [0.0, 0.0, 100.0, 100.0]),
+        el(1, "height:20px", [0.0, 0.0, 100.0, 20.0]),
+        el(1, "flex-grow:1", [0.0, 20.0, 100.0, 80.0]),
+    ], text.Fonts.new())
+}
+
+test "baselines of nested boxes" {
+    check([
+        el(0, "display:flex;align-items:baseline;width:300px", [0.0, 0.0, 300.0, 70.0]),
+        el(1, "width:20px;height:40px", [0.0, 10.0, 20.0, 40.0]),
+        el(1, "width:20px;height:10px;margin-bottom:20px", [20.0, 40.0, 20.0, 10.0]),
+        el(1, "width:20px;padding-top:15px;height:50px", [40.0, 0.0, 20.0, 50.0]),
+        el(2, "height:10px", [40.0, 15.0, 20.0, 10.0]),
+        el(1, "width:20px;height:10px;align-self:flex-start", [60.0, 0.0, 20.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "a stretched image keeps its ratio" {
+    check([
+        el(0, "width:500px", [0.0, 0.0, 500.0, 160.0]),
+        el(1, "display:flex;height:60px", [0.0, 0.0, 500.0, 60.0]),
+        image(2, "", 80.0, 40.0, [0.0, 0.0, 120.0, 60.0]),
+        el(1, "display:flex;height:60px", [0.0, 60.0, 500.0, 60.0]),
+        image(2, "align-self:center", 80.0, 40.0, [0.0, 70.0, 80.0, 40.0]),
+        el(1, "display:flex;width:50px", [0.0, 120.0, 50.0, 40.0]),
+        image(2, "", 80.0, 40.0, [0.0, 120.0, 80.0, 40.0]),
+    ], text.Fonts.new())
+}
+
+test "aspect-ratio in a row" {
+    check([
+        el(0, "display:flex;height:90px;width:400px", [0.0, 0.0, 400.0, 90.0]),
+        el(1, "aspect-ratio:1", [0.0, 0.0, 90.0, 90.0]),
+        el(1, "aspect-ratio:2;width:100px;align-self:flex-start", [90.0, 0.0, 100.0, 50.0]),
+        el(1, "flex:1", [190.0, 0.0, 210.0, 90.0]),
+    ], text.Fonts.new())
+}
+
+test "a percentage bar in a clipped track" {
+    check([
+        el(0, "display:flex;align-items:center;gap:12px;width:400px", [0.0, 0.0, 400.0, 16.0]),
+        el(1, "width:40px;height:16px", [0.0, 0.0, 40.0, 16.0]),
+        el(1, "flex:1;height:6px;overflow:hidden", [52.0, 5.0, 276.0, 6.0]),
+        el(2, "width:37.5%;height:100%", [52.0, 5.0, 103.5, 6.0]),
+        el(1, "width:60px;height:16px", [340.0, 0.0, 60.0, 16.0]),
+    ], text.Fonts.new())
+}
+
+test "shrink-to-fit counts flex-basis, gaps and padding" {
+    check([
+        el(0, "display:flex;width:800px", [0.0, 0.0, 800.0, 20.0]),
+        el(1, "display:flex;gap:10px;padding:5px", [0.0, 0.0, 210.0, 20.0]),
+        el(2, "flex:0 0 100px;height:10px", [5.0, 5.0, 100.0, 10.0]),
+        el(2, "flex:1 1 0;padding-left:30px", [115.0, 5.0, 30.0, 10.0]),
+        el(2, "width:50px", [155.0, 5.0, 50.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "a fixed two-column grid" {
+    check([
+        el(0, "display:grid;grid-template-columns:200px 200px;gap:20px;width:600px", [0.0, 0.0, 600.0, 130.0]),
+        el(1, "height:50px", [0.0, 0.0, 200.0, 50.0]),
+        el(1, "height:80px", [220.0, 0.0, 200.0, 80.0]),
+        el(1, "height:30px", [0.0, 100.0, 200.0, 30.0]),
+        el(1, "", [220.0, 100.0, 200.0, 30.0]),
+    ], text.Fonts.new())
+}
+
+test "fr shares what is left, not less than the content" {
+    check([
+        el(0, "width:500px", [0.0, 0.0, 500.0, 30.0]),
+        el(1, "display:grid;grid-template-columns:1fr 2fr 100px;column-gap:10px", [0.0, 0.0, 500.0, 10.0]),
+        el(2, "height:10px", [0.0, 0.0, 126.66, 10.0]),
+        el(2, "", [136.66, 0.0, 253.34, 10.0]),
+        el(2, "", [400.0, 0.0, 100.0, 10.0]),
+        el(1, "display:grid;grid-template-columns:1fr 1fr", [0.0, 10.0, 500.0, 10.0]),
+        el(2, "height:10px", [0.0, 10.0, 300.0, 10.0]),
+        el(3, "width:300px", [0.0, 10.0, 300.0, 0.0]),
+        el(2, "", [300.0, 10.0, 200.0, 10.0]),
+        el(1, "display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)", [0.0, 20.0, 500.0, 10.0]),
+        el(2, "height:10px", [0.0, 20.0, 250.0, 10.0]),
+        el(3, "width:300px", [0.0, 20.0, 300.0, 0.0]),
+        el(2, "", [250.0, 20.0, 250.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "auto, min-content, max-content and percent tracks" {
+    check([
+        el(0, "display:grid;grid-template-columns:auto min-content max-content 25%;width:400px", [0.0, 0.0, 400.0, 10.0]),
+        el(1, "height:10px", [0.0, 0.0, 200.0, 10.0]),
+        el(1, "", [200.0, 0.0, 40.0, 10.0]),
+        el(2, "width:40px", [200.0, 0.0, 40.0, 0.0]),
+        el(1, "", [240.0, 0.0, 60.0, 10.0]),
+        el(2, "width:60px", [240.0, 0.0, 60.0, 0.0]),
+        el(1, "", [300.0, 0.0, 100.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "spans, lines and the holes that auto-placement leaves" {
+    check([
+        el(0, "display:grid;grid-template-columns:repeat(3,100px);grid-auto-rows:10px;width:300px", [0.0, 0.0, 300.0, 40.0]),
+        el(1, "grid-column:span 2", [0.0, 0.0, 200.0, 10.0]),
+        el(1, "grid-column:span 2", [100.0, 10.0, 200.0, 10.0]),
+        el(1, "grid-column:1/-1", [0.0, 20.0, 300.0, 10.0]),
+        el(1, "grid-column:3;grid-row:1", [200.0, 0.0, 100.0, 10.0]),
+        el(1, "grid-row:2", [0.0, 10.0, 100.0, 10.0]),
+        el(1, "", [0.0, 30.0, 100.0, 10.0]),
+        el(1, "grid-column:2/4", [100.0, 30.0, 200.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "implicit tracks around the explicit ones" {
+    check([
+        el(0, "display:grid;grid-template-columns:50px;grid-auto-columns:30px;grid-template-rows:20px;grid-auto-rows:15px;width:300px;justify-content:start", [0.0, 0.0, 300.0, 50.0]),
+        el(1, "", [0.0, 0.0, 50.0, 20.0]),
+        el(1, "grid-column:3", [80.0, 0.0, 30.0, 20.0]),
+        el(1, "grid-row:3", [0.0, 35.0, 50.0, 15.0]),
+    ], text.Fonts.new())
+}
+
+test "a spanning item widens auto tracks" {
+    check([
+        el(0, "display:grid;grid-template-columns:auto auto;justify-content:start;width:400px", [0.0, 0.0, 400.0, 20.0]),
+        el(1, "width:20px;height:10px", [0.0, 0.0, 20.0, 10.0]),
+        el(1, "width:40px", [40.0, 0.0, 40.0, 10.0]),
+        el(1, "grid-column:span 2", [0.0, 10.0, 100.0, 10.0]),
+        el(2, "width:100px;height:10px", [0.0, 10.0, 100.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "place-items and place-self" {
+    check([
+        el(0, "display:grid;grid-template-columns:100px 100px;grid-template-rows:60px;place-items:center;width:200px", [0.0, 0.0, 200.0, 70.0]),
+        el(1, "width:20px;height:20px", [40.0, 20.0, 20.0, 20.0]),
+        el(1, "width:20px;height:20px;place-self:end start", [100.0, 40.0, 20.0, 20.0]),
+        el(1, "height:10px;justify-self:stretch", [0.0, 60.0, 100.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "place-content moves the tracks" {
+    check([
+        el(0, "display:grid;grid-template-columns:50px 50px;grid-auto-rows:20px;place-content:end space-between;width:200px;height:100px", [0.0, 0.0, 200.0, 100.0]),
+        el(1, "", [0.0, 60.0, 50.0, 20.0]),
+        el(1, "", [150.0, 60.0, 50.0, 20.0]),
+        el(1, "", [0.0, 80.0, 50.0, 20.0]),
+        el(1, "", [150.0, 80.0, 50.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "fr rows fill a definite height, auto rows stretch" {
+    check([
+        el(0, "width:100px", [0.0, 0.0, 100.0, 210.0]),
+        el(1, "display:grid;grid-template-rows:20px 1fr 2fr;height:110px", [0.0, 0.0, 100.0, 110.0]),
+        el(2, "", [0.0, 0.0, 100.0, 20.0]),
+        el(2, "", [0.0, 20.0, 100.0, 30.0]),
+        el(3, "height:50%", [0.0, 20.0, 100.0, 15.0]),
+        el(2, "", [0.0, 50.0, 100.0, 60.0]),
+        el(1, "display:grid;height:100px", [0.0, 110.0, 100.0, 100.0]),
+        el(2, "height:10px", [0.0, 110.0, 100.0, 10.0]),
+        el(2, "", [0.0, 165.0, 100.0, 45.0]),
+    ], text.Fonts.new())
+}
+
+test "a brand in the corner" {
+    check([
+        el(0, "position:relative;width:600px;height:300px;padding:40px;border:5px solid", [0.0, 0.0, 600.0, 300.0]),
+        el(1, "position:absolute;right:24px;bottom:16px", [481.0, 259.0, 90.0, 20.0]),
+        el(2, "width:90px;height:20px", [481.0, 259.0, 90.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "absolute boxes stretch between insets" {
+    check([
+        el(0, "position:relative;width:400px;height:200px", [0.0, 0.0, 400.0, 200.0]),
+        el(1, "position:absolute;inset:0", [0.0, 0.0, 400.0, 200.0]),
+        el(2, "height:50%", [0.0, 0.0, 400.0, 100.0]),
+        el(1, "position:absolute;left:10%;right:20px;top:10px;height:25%", [40.0, 10.0, 340.0, 50.0]),
+        el(1, "position:absolute;inset:0;margin:auto;width:100px;height:50px", [150.0, 75.0, 100.0, 50.0]),
+        el(1, "position:absolute;top:0;bottom:0;left:0;aspect-ratio:1", [0.0, 0.0, 200.0, 200.0]),
+    ], text.Fonts.new())
+}
+
+test "absolute boxes without insets stay where they'd flow" {
+    check([
+        el(0, "width:400px;padding:10px", [0.0, 0.0, 400.0, 170.0]),
+        el(1, "height:30px;margin-bottom:10px", [10.0, 10.0, 380.0, 30.0]),
+        el(1, "position:absolute;width:20px;height:20px", [10.0, 50.0, 20.0, 20.0]),
+        el(1, "height:10px", [10.0, 50.0, 380.0, 10.0]),
+        el(1, "display:flex;height:100px;justify-content:center;align-items:center", [10.0, 60.0, 380.0, 100.0]),
+        el(2, "position:absolute;width:20px;height:20px", [190.0, 100.0, 20.0, 20.0]),
+        el(2, "width:50px;height:10px", [175.0, 105.0, 50.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "the nearest positioned ancestor contains, else the viewport" {
+    check([
+        el(0, "width:300px;height:100px;margin:20px", [20.0, 20.0, 300.0, 100.0]),
+        el(1, "position:relative;padding:10px;margin:10px;height:50px", [30.0, 30.0, 280.0, 50.0]),
+        el(2, "height:20px", [40.0, 40.0, 260.0, 20.0]),
+        el(3, "position:absolute;right:0;bottom:0;width:50%;height:10px", [170.0, 70.0, 140.0, 10.0]),
+        el(1, "position:absolute;right:0;bottom:0;width:50%;height:10px", [400.0, 590.0, 400.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "relative offsets move the box and its content only" {
+    check([
+        el(0, "width:200px;height:100px", [0.0, 0.0, 200.0, 100.0]),
+        el(1, "position:relative;left:10%;top:10%;height:20px", [20.0, 10.0, 200.0, 20.0]),
+        el(2, "height:10px", [20.0, 10.0, 200.0, 10.0]),
+        el(1, "position:relative;right:5px;bottom:5px;height:20px", [-5.0, 15.0, 200.0, 20.0]),
+    ], text.Fonts.new())
+}
+
+test "display none takes no space" {
+    check([
+        el(0, "display:flex;gap:10px;width:300px", [0.0, 0.0, 300.0, 10.0]),
+        el(1, "width:20px;height:10px", [0.0, 0.0, 20.0, 10.0]),
+        el(1, "display:none", [0.0, 0.0, 0.0, 0.0]),
+        el(2, "width:50px", [0.0, 0.0, 0.0, 0.0]),
+        el(1, "width:20px", [30.0, 0.0, 20.0, 10.0]),
+    ], text.Fonts.new())
+}
+
+test "a card" {
+    check([
+        el(0, "display:flex;width:800px;height:420px;padding:48px;gap:40px;align-items:center", [0.0, 0.0, 800.0, 420.0]),
+        image(1, "width:324px;height:324px;border-radius:24px", 640.0, 640.0, [48.0, 48.0, 324.0, 324.0]),
+        el(1, "flex:1;min-width:0;display:flex;flex-direction:column;gap:12px;align-self:stretch;justify-content:space-between", [412.0, 48.0, 340.0, 324.0]),
+        el(2, "display:flex;justify-content:space-between;align-items:center", [412.0, 48.0, 340.0, 32.0]),
+        el(3, "width:120px;height:24px", [412.0, 52.0, 120.0, 24.0]),
+        el(3, "width:32px;height:32px", [720.0, 48.0, 32.0, 32.0]),
+        el(2, "display:flex;flex-direction:column;gap:8px;overflow:hidden", [412.0, 138.0, 340.0, 168.0]),
+        el(3, "height:120px;width:700px", [412.0, 138.0, 700.0, 120.0]),
+        el(3, "height:40px", [412.0, 266.0, 340.0, 40.0]),
+        el(2, "height:8px;overflow:hidden;display:flex", [412.0, 364.0, 340.0, 8.0]),
+        el(3, "width:42%;height:100%", [412.0, 364.0, 142.8, 8.0]),
+    ], text.Fonts.new())
+}
+
+test "text: a paragraph wraps in its block" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;width:200px", [0.0, 0.0, 200.0, 90.0]),
+            words(1, "The quick brown fox jumps over the lazy dog"),
+        ], fonts()?)
+    }
+}
+
+test "text: inline elements and breaks join one paragraph" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;width:400px", [0.0, 0.0, 400.0, 65.0]),
+            words(1, "One "),
+            inline(1, "display:inline;font-weight:700"),
+            words(2, "two"),
+            line_break(1),
+            words(1, "three"),
+            el(1, "height:5px", [0.0, 60.0, 400.0, 5.0]),
+        ], fonts()?)
+    }
+}
+
+test "text: anonymous flex items" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;display:flex;gap:10px;width:400px;align-items:center", [0.0, 0.0, 400.0, 50.0]),
+            words(1, "Hello"),
+            el(1, "width:20px;height:50px", [58.2, 0.0, 20.0, 50.0]),
+            words(1, "  "),
+            el(1, "padding:0 7px", [88.2, 10.0, 69.62, 30.0]),
+            words(2, "World"),
+        ], fonts()?)
+    }
+}
+
+test "text: a title is cut short by min-width 0" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;display:flex;width:300px", [0.0, 0.0, 300.0, 30.0]),
+            el(1, "flex:1;min-width:0", [0.0, 0.0, 257.09, 30.0]),
+            el(2, "white-space:nowrap;overflow:hidden;text-overflow:ellipsis", [0.0, 0.0, 257.09, 30.0]),
+            words(3, "A very long title that never fits on a card like this"),
+            el(1, "flex-shrink:0", [257.09, 0.0, 42.91, 30.0]),
+            words(2, "3:45"),
+        ], fonts()?)
+    }
+}
+
+test "text: words set the smallest width of an item" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;display:flex;width:100px", [0.0, 0.0, 100.0, 60.0]),
+            el(1, "flex:1", [0.0, 0.0, 127.05, 60.0]),
+            words(2, "Extraordinary words"),
+            el(1, "flex:1", [127.05, 0.0, 12.25, 60.0]),
+            words(2, "a b"),
+        ], fonts()?)
+    }
+}
+
+test "text: line-clamp" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;width:200px", [0.0, 0.0, 200.0, 65.0]),
+            el(1, "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden", [0.0, 0.0, 200.0, 60.0]),
+            words(2, "The quick brown fox jumps over the lazy dog and runs away"),
+            el(1, "height:5px", [0.0, 60.0, 200.0, 5.0]),
+        ], fonts()?)
+    }
+}
+
+test "text: baselines of different sizes" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;display:flex;align-items:baseline;width:400px", [0.0, 0.0, 400.0, 48.0]),
+            el(1, "font-size:40px;line-height:48px", [0.0, 0.0, 47.03, 48.0]),
+            words(2, "72"),
+            el(1, "font-size:14px;line-height:20px", [47.03, 23.0, 36.58, 20.0]),
+            words(2, "beats"),
+            el(1, "font-size:14px;line-height:20px;align-self:center", [83.61, 14.0, 7.66, 20.0]),
+            words(2, "x"),
+        ], fonts()?)
+    }
+}
+
+test "text: shrink-to-fit in a corner" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;position:relative;width:400px;height:100px", [0.0, 0.0, 400.0, 100.0]),
+            el(1, "position:absolute;right:10px;bottom:10px", [280.09, 60.0, 109.91, 30.0]),
+            words(2, "platelet.dev"),
+            el(1, "position:absolute;left:350px;top:0", [350.0, 0.0, 57.94, 90.0]),
+            words(2, "wraps at the edge"),
+        ], fonts()?)
+    }
+}
+
+test "text: grid tracks fit the words" {
+    provide { std.sys.Host } {
+        check([
+            el(0, "font:20px/30px Inter;display:grid;grid-template-columns:auto 1fr max-content;width:400px", [0.0, 0.0, 400.0, 30.0]),
+            words(1, "Label"),
+            el(1, "", [51.3, 0.0, 272.92, 30.0]),
+            el(1, "", [324.22, 0.0, 75.78, 30.0]),
+            words(2, "12 plays"),
+        ], fonts()?)
+    }
+}
+
+test "text sits in the content box and names its block" {
+    let all = [el(0, "width:100px;padding:10px;line-height:20px", [0.0; 4]), el(1, "margin-left:5px", [0.0; 4]), inline(2, ""), words(3, "a"), line_break(2), words(2, "b")]
+    let got = lay_out(all, text.Fonts.new())
+    assert got.texts.len() == 1
+    assert got.texts[0].node == 1 && got.texts[0].x == 15.0 && got.texts[0].y == 10.0
+    assert got.boxes[1].h == 40.0
+    // What is inline has no box.
+    assert got.boxes[2] == NOTHING && got.boxes[3] == NOTHING
+}
+
+test "an inline-block gets a line of its own, aligned like text" {
+    let got = lay_out([
+        el(0, "width:200px;line-height:20px;text-align:center", [0.0; 4]), words(1, "a"),
+        el(1, "display:inline-block;padding:0 10px;height:30px", [0.0; 4]), words(1, "b"),
+    ], text.Fonts.new())
+    let pill = got.boxes[2]
+    assert pill.y == 20.0 && pill.h == 30.0 && near(pill.x, 100.0 - pill.w / 2.0)
+    assert got.texts.len() == 2 && got.texts[1].y == 50.0
+    assert got.boxes[0].h == 70.0
+}
+
+test "white space only makes a box where it shows" {
+    let got = lay_out([el(0, "line-height:20px", [0.0; 4]), words(1, " \n "), el(1, "height:5px", [0.0; 4]), words(1, "\t")], text.Fonts.new())
+    assert got.texts.is_empty() && got.boxes[0].h == 5.0
+}
+
+/// Every number is finite and there is a box for every node.
+priv fn check_sane(l: Layout, count: u64) needs { std.test.Asserts } {
+    std.test.assert_eq("boxes", l.boxes.len(), count)
+    for b in l.boxes {
+        if !(b.x.abs() <= LIMIT && b.y.abs() <= LIMIT && b.w >= 0.0 && b.w <= LIMIT && b.h >= 0.0 && b.h <= LIMIT) { std.test.fail_msg("a box is out of range") }
+    }
+}
+
+test "a thousand levels neither trap nor hang" {
+    for style in ["", "display:flex;padding:1px", "display:flex;flex-direction:column;align-items:center", "display:flex;align-items:baseline;flex-wrap:wrap",
+        "display:grid;grid-template-columns:1fr auto", "display:grid;grid-template-rows:25% auto", "aspect-ratio:2", "display:inline", "position:absolute;inset:1px", "display:inline-block"] {
+        let all: Vec<Entry> = []
+        for i in 0..1000u32 { all.push(el(i, style, [0.0; 4])) }
+        all.push(words(1000, "deep"))
+        check_sane(lay_out(all.view_of(), text.Fonts.new()), 1001)
+    }
+}
+
+@overflow(wrap)
+priv fn random(mut x: u32, below: u32) -> u32 {
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    x % below
+}
+
+priv const NUMBERS: [f32; 11] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.MAX, -1.0e30, -50.0, 0.0, 1.0e-40, 0.5, 100.0, 1.0e9]
+
+priv fn any_number(mut x: u32) -> f32 { NUMBERS[random(mut x, 11).to_u64()] }
+priv fn any_len(mut x: u32) -> css.Len {
+    if random(mut x, 3) == 0 { css.AUTO } else { css.Len { auto: false, px: any_number(mut x), pct: if random(mut x, 3) == 0 { any_number(mut x) } else { 0.0 } } }
+}
+priv fn any_edges(mut x: u32) -> css.Edges<css.Len> {
+    css.Edges<css.Len> { top: any_len(mut x), right: any_len(mut x), bottom: any_len(mut x), left: any_len(mut x) }
+}
+priv fn any_tracks(mut x: u32) -> Vec<css.Track> {
+    let out: Vec<css.Track> = []
+    for _ in 0..random(mut x, 4) {
+        out.push(match random(mut x, 6) {
+            0 => .Auto, 1 => .Fixed(any_len(mut x)), 2 => .Fr(any_number(mut x)), 3 => .MinMax(any_len(mut x), any_number(mut x)), 4 => .MinContent, _ => .MaxContent
+        })
+    }
+    out
+}
+priv fn any_place(mut x: u32) -> css.Placement {
+    css.Placement { start: [0i32, 1, -1, 3, -900, 2_147_483_647, std.i32.MIN][random(mut x, 7).to_u64()], span: [0u32, 1, 2, 900, 4_294_967_295][random(mut x, 5).to_u64()] }
+}
+
+test "no value of any property traps" {
+    let none = css.Slice { start: 0, end: 0 }
+    let view = base.Size { w: 800.0, h: 600.0 }
+    let x: u32 = 2_463_534_242
+    for _ in 0..400 {
+        let tree = css.Tree { nodes: [], bytes: b"img br" }
+        let images: Vec<base.Size> = []
+        for i in 0..24u32 {
+            let parent = if i == 0 { std.u32.MAX } else { i - 1 - random(mut x, std.num.min(i, 3)) }
+            let tag = match random(mut x, 8) { 0 => css.Slice { start: 0, end: 3 }, 1 => css.Slice { start: 4, end: 6 }, _ => none }
+            tree.nodes.push(css.Node { kind: .Element, parent, tag, id: none, class: none, style: none, src: none, text: none })
+            images.push(if random(mut x, 6) == 0 { base.Size { w: any_number(mut x), h: any_number(mut x) } } else { NO_SIZE })
+        }
+        let styles = css.Sheet.parse(b"").compute(tree, view)
+        for s in mut styles.of {
+            s.display = [css.Display.Block, .Flex, .Grid, .Inline, .InlineBlock, .LineClamp][random(mut x, 6).to_u64()]
+            s.position = [css.Position.Static, .Static, .Relative, .Absolute][random(mut x, 4).to_u64()]
+            s.direction = [css.Direction.Row, .RowReverse, .Column, .ColumnReverse][random(mut x, 4).to_u64()]
+            s.wrap = [css.Wrap.NoWrap, .Wrap, .WrapReverse][random(mut x, 3).to_u64()]
+            s.clip = random(mut x, 3) == 0
+            s.border_box = random(mut x, 3) != 0
+            if random(mut x, 2) == 0 { s.width = any_len(mut x); s.min_height = any_len(mut x); s.max_width = any_len(mut x) }
+            if random(mut x, 2) == 0 { s.height = any_len(mut x); s.min_width = any_len(mut x); s.max_height = any_len(mut x) }
+            if random(mut x, 3) == 0 { s.margin = any_edges(mut x); s.inset = any_edges(mut x); s.aspect_ratio = any_number(mut x) }
+            if random(mut x, 3) == 0 { s.padding = any_edges(mut x); s.border.left = any_number(mut x); s.border.top = any_number(mut x) }
+            if random(mut x, 2) == 0 { s.grow = any_number(mut x); s.shrink = any_number(mut x); s.basis = any_len(mut x) }
+            if random(mut x, 3) == 0 { s.row_gap = any_len(mut x); s.column_gap = any_len(mut x); s.order = any_place(mut x).start }
+            s.align_items = [css.Align.Normal, .Center, .Baseline, .End, .Stretch][random(mut x, 5).to_u64()]
+            s.justify_content = [css.Align.Normal, .Center, .SpaceBetween, .SpaceAround, .SpaceEvenly][random(mut x, 5).to_u64()]
+            s.columns = any_tracks(mut x)
+            s.rows = any_tracks(mut x)
+            if random(mut x, 3) == 0 { s.column = any_place(mut x); s.row = any_place(mut x) }
+        }
+        check_sane(layout(tree, styles, images.view_of(), text.Fonts.new(), view), 24)
+    }
+}
+
+test "trees and lists that don't fit together give empty boxes" {
+    let view = base.Size { w: 800.0, h: 600.0 }
+    let none = css.Slice { start: 0, end: 0 }
+    let tree = css.Tree { nodes: [], bytes: [] }
+    assert layout(tree, css.Styles { of: [], families: [] }, [], text.Fonts.new(), view).boxes.is_empty()
+    let wild = css.Slice { start: 7, end: 4_000_000_000 }
+    // A parent after its child, and text out of range.
+    for parent in [std.u32.MAX, 0, 5, 2] {
+        tree.nodes.push(css.Node { kind: if parent == 0 { .Text } else { .Element }, parent, tag: none, id: none, class: none, style: none, src: none, text: wild })
+    }
+    let styles = css.Sheet.parse(b"").compute(css.Tree { nodes: [tree.nodes[0], tree.nodes[0], tree.nodes[0], tree.nodes[0]], bytes: [] }, view)
+    check_sane(layout(tree, styles, [], text.Fonts.new(), view), 4)
+    check_sane(layout(tree, css.Styles { of: [], families: [] }, [], text.Fonts.new(), base.Size { w: std.f32.NAN, h: -5.0 }), 4)
+}

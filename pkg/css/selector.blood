@@ -1,0 +1,419 @@
+/// Selectors: parsing, and matching against a tree.
+namespace css
+
+/// How a compound relates to the one on its left.
+@derive(Copy, Eq, Show)
+priv enum Combinator { First, Descendant, Child, Next, Later }
+
+@derive(Copy, Eq, Show)
+priv enum Simple {
+    /// [[name_hash]]es.
+    Tag(u64), Class(u64), Id(u64)
+    Root
+    /// `:nth-child(an+b)`, counted from the start or the end.
+    Nth(i32, i32), NthLast(i32, i32)
+    /// Ranges of [[Selectors.nested]].
+    Is(Span), Not(Span)
+    /// Understood as a selector, but nothing in a tree can tell whether it matches (`:hover`,
+    /// `::before`, attributes), so it doesn't.
+    Never
+}
+
+@derive(Copy)
+priv struct Compound { combinator: Combinator, simples: Span }
+
+/// `specificity` has 8 bits for each of ids, classes and tags.
+@derive(Copy)
+priv struct Selector { compounds: Span, specificity: u32, rule: u32,
+    /// The next selector in the same [[Index]] bucket.
+    next: u32 }
+
+/// The parts of all selectors, which refer to each other by index.
+pub struct Selectors { simples: Vec<Simple>, compounds: Vec<Compound>, nested: Vec<Selector> }
+
+/// No selectors.
+pub fn Selectors.new() -> Selectors { Selectors { simples: [], compounds: [], nested: [] } }
+
+/// Bounds the recursion of matching.
+priv const MAX_COMPOUNDS: u64 = 64
+priv const MAX_NESTING: u32 = 8
+
+@derive(Copy)
+priv struct Specificity { ids: u32, classes: u32, tags: u32 }
+
+priv fn pack_specificity(s: Specificity) -> u32 {
+    (std.num.min<u32>(s.ids, 255) << 16) | (std.num.min<u32>(s.classes, 255) << 8) | std.num.min<u32>(s.tags, 255)
+}
+
+/// One selector up to a comma or the end. Fails if it isn't valid CSS; `p.partial` is set if it
+/// has a part that never matches.
+pub fn Parser.selector(mut p: Parser, mut s: Selectors, rule: u32) -> Selector fails { Bad } {
+    // Collected here because nested selectors append to the shared lists meanwhile.
+    let compounds: Vec<Compound> = []
+    let total = Specificity { ids: 0, classes: 0, tags: 0 }
+    let combinator: Combinator = .First
+    p.skip()
+    loop {
+        if compounds.len() == MAX_COMPOUNDS { fail Bad {} }
+        let simples = p.compound(mut s, mut total)?
+        let from = s.simples.len().to_u32()
+        s.simples.append_copy(simples)
+        compounds.push(Compound { combinator, simples: Span { from, to: s.simples.len().to_u32() } })
+        let spaced = p.at < p.end && p.tokens[p.at].kind == TokenKind.Space
+        if p.done() || p.is_next(.Comma) { break }
+        combinator = if p.take_delim('>') { .Child } else if p.take_delim('+') { .Next } else if p.take_delim('~') { .Later } else if spaced { .Descendant } else { fail Bad {} }
+        p.skip()
+    }
+    let from = s.compounds.len().to_u32()
+    s.compounds.append_copy(compounds)
+    Selector { compounds: Span { from, to: s.compounds.len().to_u32() }, specificity: pack_specificity(total), rule, next: std.u32.MAX }
+}
+
+priv fn Parser.compound(mut p: Parser, mut s: Selectors, mut total: Specificity) -> Vec<Simple> fails { Bad } {
+    let out: Vec<Simple> = []
+    let start = p.at
+    while p.at < p.end {
+        let token = p.tokens[p.at]
+        match token.kind {
+            .Ident => {
+                if p.at != start { fail Bad {} }
+                out.push(.Tag(name_hash(token.text(p.bytes), true)))
+                total.tags += 1
+                p.at += 1
+            }
+            .Hash => {
+                let name = token.text(p.bytes)
+                if name.len() == 0 || is_digit(name[0]) { fail Bad {} }
+                out.push(.Id(name_hash(name, false)))
+                total.ids += 1
+                p.at += 1
+            }
+            .Delim => {
+                if token.ch == '*' && p.at == start {
+                    p.at += 1
+                    continue
+                }
+                if token.ch != '.' || p.at + 1 >= p.end || p.tokens[p.at + 1].kind != TokenKind.Ident { break }
+                out.push(.Class(name_hash(p.tokens[p.at + 1].text(p.bytes), false)))
+                total.classes += 1
+                p.at += 2
+            }
+            .OpenSquare => {
+                p.partial = true
+                out.push(.Never)
+                total.classes += 1
+                p.at = token.mate.to_u64() + 1
+            }
+            .Colon => {
+                p.at += 1
+                p.pseudo(mut s, mut out, mut total)?
+            }
+            _ => break,
+        }
+    }
+    if p.at == start { fail Bad {} }
+    out
+}
+
+/// What follows the first colon.
+priv fn Parser.pseudo(mut p: Parser, mut s: Selectors, mut out: Vec<Simple>, mut total: Specificity) fails { Bad } {
+    let element = p.at < p.end && p.tokens[p.at].kind == TokenKind.Colon
+    if element { p.at += 1 }
+    if p.at >= p.end || !(p.tokens[p.at].kind is .Ident | .Function) { fail Bad {} }
+    if element {
+        p.partial = true
+        out.push(.Never)
+        p.at = if p.tokens[p.at].kind == TokenKind.Function { p.tokens[p.at].mate.to_u64() + 1 } else { p.at + 1 }
+        return
+    }
+    let where_only = p.is_call("where")
+    if where_only || p.is_call("is") || p.is_call("matches") || p.is_call("not") {
+        let negated = p.is_call("not")
+        if p.depth >= MAX_NESTING { fail Bad {} }
+        let inner = p.enter()?
+        let list: Vec<Selector> = []
+        let most: u32 = 0
+        while !inner.done() {
+            let selector = inner.selector(mut s, 0)?
+            most = std.num.max<u32>(most, selector.specificity)
+            list.push(selector)
+            if inner.done() { break }
+            if !inner.take(.Comma) || inner.done() { fail Bad {} }
+        }
+        let findings = inner.finish()?
+        p.leave(findings)
+        if negated && list.len() == 0 { fail Bad {} }
+        let from = s.nested.len().to_u32()
+        s.nested.append_copy(list)
+        let span = Span { from, to: s.nested.len().to_u32() }
+        out.push(if negated { .Not(span) } else { .Is(span) })
+        if !where_only {
+            total.ids += most >> 16
+            total.classes += (most >> 8) & 255
+            total.tags += most & 255
+        }
+        return
+    }
+    total.classes += 1
+    let last = p.is_call("nth-last-child")
+    if last || p.is_call("nth-child") {
+        let open = p.tokens[p.at]
+        let close = open.mate.to_u64()
+        // Its tokens don't follow the grammar (`-n+3`, `2n-1`), so read the source.
+        let from = if p.at + 1 < close { p.tokens[p.at + 1].at } else { p.tokens[close].at }
+        let text = p.bytes[from.to_u64()..p.tokens[close].at.to_u64()]
+        let simple = nth(text, last)
+        p.at = close + 1
+        if simple == Simple.Never { p.partial = true }
+        out.push(simple)
+        return
+    }
+    if p.word("root") {
+        out.push(.Root)
+    } else if p.word("first-child") {
+        out.push(.Nth(0, 1))
+    } else if p.word("last-child") {
+        out.push(.NthLast(0, 1))
+    } else if p.word("only-child") {
+        out.push(.Nth(0, 1))
+        out.push(.NthLast(0, 1))
+    } else {
+        p.partial = true
+        out.push(.Never)
+        p.at = if p.tokens[p.at].kind == TokenKind.Function { p.tokens[p.at].mate.to_u64() + 1 } else { p.at + 1 }
+    }
+}
+
+/// Far more siblings than there can be.
+priv const MAX_NTH: i32 = 100_000_000
+
+/// `an+b`, `odd` or `even`; `.Never` for anything else.
+priv fn nth(source: [u8], last: bool) -> Simple {
+    let from: u64 = 0
+    let end = source.len()
+    while from < end && is_space(source[from]) { from += 1 }
+    while end > from && is_space(source[end - 1]) { end -= 1 }
+    let text = source[from..end]
+    let parsed: Option<(i32, i32)> = if is_word(text, "odd") { .Some((2, 1)) } else if is_word(text, "even") { .Some((2, 0)) } else { an_plus_b(text) }
+    let .Some((a, b)) = parsed else { return .Never }
+    if last { .NthLast(a, b) } else { .Nth(a, b) }
+}
+
+priv fn read_digits(text: [u8], mut at: u64) -> Option<i32> {
+    let start = at
+    let v: i32 = 0
+    while at < text.len() && is_digit(text[at]) {
+        v = std.num.min<i32>(v * 10 + (text[at] - '0').to_i32(), MAX_NTH)
+        at += 1
+    }
+    if at == start { .None } else { .Some(v) }
+}
+
+priv fn read_sign(text: [u8], mut at: u64) -> i32 {
+    if at >= text.len() || (text[at] != '+' && text[at] != '-') { return 0 }
+    at += 1
+    if text[at - 1] == '-' { -1 } else { 1 }
+}
+
+priv fn an_plus_b(text: [u8]) -> Option<(i32, i32)> {
+    let at: u64 = 0
+    let sign = read_sign(text, mut at)
+    let factor = if sign < 0 { -1 } else { 1 }
+    let first = read_digits(text, mut at)
+    if at >= text.len() {
+        let .Some(b) = first else { return .None }
+        return .Some((0, factor * b))
+    }
+    if lower(text[at]) != 'n' { return .None }
+    at += 1
+    let a = factor * (first ?? 1)
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    if at >= text.len() { return .Some((a, 0)) }
+    let offset_sign = read_sign(text, mut at)
+    if offset_sign == 0 { return .None }
+    while at < text.len() && is_space(text[at]) { at += 1 }
+    let .Some(b) = read_digits(text, mut at) else { return .None }
+    if at < text.len() { return .None }
+    .Some((a, offset_sign * b))
+}
+
+priv const NO_NODE: u32 = std.u32.MAX
+
+/// What selectors ask about a node. A text node has none of it.
+@derive(Copy)
+priv struct Fact {
+    tag: u64
+    /// 0 for none.
+    id: u64
+    /// In [[Facts.classes]].
+    classes: Span
+    parent: u32
+    /// The element before this one with the same parent.
+    previous: u32
+    /// 1-based, among the parent's elements.
+    index: u32
+    /// How many elements it has.
+    children: u32
+    last_child: u32
+}
+
+/// A tree prepared for matching.
+pub struct Facts { nodes: Vec<Fact>, classes: Vec<u64> }
+
+/// Hashes names and counts siblings, once per tree.
+pub fn Facts.of(tree: Tree) -> Facts {
+    let nodes: Vec<Fact> = Vec.with_capacity(tree.nodes.len())
+    let classes: Vec<u64> = []
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        let from = classes.len().to_u32()
+        let fact = Fact { tag: 0, id: 0, classes: Span { from, to: from }, parent: node.parent, previous: NO_NODE, index: 1, children: 0, last_child: NO_NODE }
+        if node.kind == Kind.Element {
+            fact.tag = name_hash(tree.of(node.tag), true)
+            if node.id.end > node.id.start { fact.id = name_hash(tree.of(node.id), false) }
+            let text = tree.of(node.class)
+            let at: u64 = 0
+            while at < text.len() {
+                let start = at
+                while at < text.len() && !is_space(text[at]) { at += 1 }
+                if at > start { classes.push(name_hash(text[start..at], false)) }
+                at += 1
+            }
+            fact.classes.to = classes.len().to_u32()
+            if node.parent < i {
+                fact.previous = nodes[node.parent].last_child
+                fact.index = nodes[node.parent].children + 1
+                nodes[node.parent].children = fact.index
+                nodes[node.parent].last_child = i.to_u32()
+            }
+        }
+        nodes.push(fact)
+    }
+    Facts { nodes: move nodes, classes: move classes }
+}
+
+/// Why a selector doesn't match, which tells how far to go back: trying every combination of
+/// ancestors and siblings would take exponential time.
+@derive(Copy, Eq)
+priv enum Outcome { Match, RetryLater, RetryAncestor, Fail }
+
+/// Whether `selector` matches the element `node`.
+pub fn Selectors.matches(s: Selectors, selector: Selector, facts: Facts, node: u32) -> bool {
+    match_from(s, selector.compounds.from, selector.compounds.to, facts, node) == Outcome.Match
+}
+
+/// Matches the compounds from `first` up to `end`, the last of them on `node`.
+priv fn match_from(s: Selectors, first: u32, end: u32, facts: Facts, node: u32) -> Outcome {
+    if end <= first { return .Fail }
+    let compound = s.compounds[end - 1]
+    if !match_compound(s, compound, facts, node) { return .RetryLater }
+    let combinator = compound.combinator
+    if combinator == Combinator.First { return .Match }
+    let sibling = combinator is .Next | .Later
+    let at = node
+    loop {
+        at = if sibling { facts.nodes[at].previous } else { facts.nodes[at].parent }
+        if at == NO_NODE { return if sibling { .RetryAncestor } else { .Fail } }
+        let outcome = match_from(s, first, end - 1, facts, at)
+        if outcome is .Match | .Fail || combinator == Combinator.Next { return outcome }
+        if combinator == Combinator.Child { return .RetryAncestor }
+        if combinator == Combinator.Later && outcome == Outcome.RetryAncestor { return outcome }
+    }
+}
+
+priv fn match_compound(s: Selectors, compound: Compound, facts: Facts, node: u32) -> bool {
+    let fact = facts.nodes[node]
+    for i in compound.simples.from..compound.simples.to {
+        let good = match s.simples[i] {
+            .Tag(name) => fact.tag == name,
+            .Id(name) => fact.id == name,
+            .Class(name) => has_class(facts, fact, name),
+            .Root => fact.parent == NO_NODE,
+            .Nth(a, b) => is_nth(fact.index, a, b),
+            .NthLast(a, b) => {
+                let count = if fact.parent == NO_NODE { 1 } else { facts.nodes[fact.parent].children }
+                is_nth(count + 1 - fact.index, a, b)
+            }
+            .Is(list) => matches_any(s, list, facts, node),
+            .Not(list) => !matches_any(s, list, facts, node),
+            .Never => false,
+        }
+        if !good { return false }
+    }
+    true
+}
+
+priv fn matches_any(s: Selectors, list: Span, facts: Facts, node: u32) -> bool {
+    for i in list.from..list.to {
+        if s.matches(s.nested[i], facts, node) { return true }
+    }
+    false
+}
+
+priv fn has_class(facts: Facts, fact: Fact, name: u64) -> bool {
+    for i in fact.classes.from..fact.classes.to {
+        if facts.classes[i] == name { return true }
+    }
+    false
+}
+
+priv fn is_nth(index: u32, a: i32, b: i32) -> bool {
+    let distance = index.to_i32() - b
+    if a == 0 { distance == 0 } else { distance % a == 0 && distance / a >= 0 }
+}
+
+/// Finds the selectors whose rightmost compound could match a node: a hash table from an id, class
+/// or tag to a list linked through [[Selector.next]].
+pub struct Index { keys: Vec<u64>, heads: Vec<u32>,
+    /// Selectors that name none of these.
+    anywhere: u32 }
+
+/// Keep the three kinds of names apart in one table.
+priv const ID_KEY: u64 = 0x9E37_79B9_7F4A_7C15
+priv const TAG_KEY: u64 = 0xC2B2_AE3D_27D4_EB4F
+
+/// Files every selector of `list`, and links those of one bucket.
+pub fn Index.of(mut list: Vec<Selector>, s: Selectors) -> Index {
+    let size: u64 = 16
+    while size < list.len() * 2 { size *= 2 }
+    let index = Index { keys: Vec.filled(size, 0u64), heads: Vec.filled(size, NO_NODE), anywhere: NO_NODE }
+    for i in 0..list.len() {
+        // The rarest kind of name leaves the fewest candidates.
+        let last = s.compounds[list[i].compounds.to - 1]
+        let key: Option<u64> = .None
+        let best: u32 = 0
+        for k in last.simples.from..last.simples.to {
+            let (rank, name): (u32, u64) = match s.simples[k] {
+                .Id(name) => (3, name ^ ID_KEY),
+                .Class(name) => (2, name),
+                .Tag(name) => (1, name ^ TAG_KEY),
+                _ => (0, 0),
+            }
+            if rank > best {
+                best = rank
+                key = .Some(name)
+            }
+        }
+        if key is .Some(name) {
+            let at = index.find(name)
+            index.keys[at] = name
+            list[i].next = index.heads[at]
+            index.heads[at] = i.to_u32()
+        } else {
+            list[i].next = index.anywhere
+            index.anywhere = i.to_u32()
+        }
+    }
+    index
+}
+
+/// The place of `key`, or a free one. The table is at most half full.
+priv fn Index.find(index: Index, key: u64) -> u64 {
+    let mask = index.keys.len() - 1
+    let at = (key ^ (key >> 32)) & mask
+    while index.heads[at] != NO_NODE && index.keys[at] != key { at = (at + 1) & mask }
+    at
+}
+
+/// The first selector filed under `key`, or [[NO_NODE]].
+pub fn Index.head(index: Index, key: u64) -> u32 { index.heads[index.find(key)] }

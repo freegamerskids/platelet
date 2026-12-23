@@ -1,0 +1,83 @@
+/// Decodes a picture at the size it is drawn at. Large JPEGs and PNGs are shrunk while decoding.
+/// Animations give their first frame.
+namespace picture
+
+/// Straight RGBA8. `opaque` means every alpha is 255.
+pub struct Picture { pub w: u32, pub h: u32, pub pixels: Vec<u8>, pub opaque: bool }
+
+priv enum Format { Jpeg, Png, Webp, Gif }
+
+priv fn format_of(data: [u8]) -> Format fails { Fault } {
+    if data.len() >= 3 && data[0..3].eq(b"\xff\xd8\xff") { return .Jpeg }
+    if data.len() >= 4 && data[0..4].eq(b"\x89PNG") { return .Png }
+    if data.len() >= 12 && data[0..4].eq(b"RIFF") && data[8..12].eq(b"WEBP") { return .Webp }
+    if data.len() >= 4 && data[0..4].eq(b"GIF8") { return .Gif }
+    fail Fault.Unsupported
+}
+
+/// Width and height as displayed (after a JPEG's EXIF orientation), from the header alone.
+pub fn natural_size(data: [u8]) -> (u32, u32) fails { Fault } {
+    let size = match format_of(data)? {
+        .Jpeg => {
+            let info = jpeg_info(data)?
+            if info.orientation >= 5 { info.size.flipped() } else { info.size }
+        },
+        .Png => png_info(data)?.size,
+        .Webp => Webp.open(data)?.size,
+        .Gif => {
+            if data.len() < 10 { fail Fault.DecodeFailed }
+            Size { w: std.bytes.load_u16_le(data, 6).to_u32(), h: std.bytes.load_u16_le(data, 8).to_u32() }
+        },
+    }
+    if size.w == 0 || size.h == 0 { fail Fault.DecodeFailed }
+    (size.w, size.h)
+}
+
+priv fn decode(data: [u8], size: Size, crop: bool) -> Raster fails { Fault } {
+    match format_of(data)? {
+        .Jpeg => decode_jpeg(data, size, crop)?,
+        .Png => decode_png(data, size, crop)?,
+        .Webp => {
+            let w = Webp.open(data)?
+            if !w.animated { return w.still(data)? }
+            if w.next(data)? is .None { fail Fault.DecodeFailed }
+            if !w.has_alpha {
+                let all = w.canvas.view_of_mut()
+                hide_alpha(mut all)
+            }
+            let opaque = all_opaque(w.canvas.view_of())
+            Raster { size: w.size, pixels: move w.canvas, opaque }
+        },
+        .Gif => {
+            let g = Gif.open(data)?
+            if g.next(data)? is .None { fail Fault.DecodeFailed }
+            let opaque = all_opaque(g.canvas.view_of())
+            Raster { size: g.size, pixels: move g.canvas, opaque }
+        },
+    }
+}
+
+/// Resampling weights of the last picture; a row of covers has the same for all.
+pub struct Weights { last: Option<Resampler> }
+
+pub fn Weights.new() -> Weights { Weights { last: .None } }
+
+/// The picture stretched to `w` x `h`; with `crop`, its centered part of that shape instead.
+pub fn decode_to(data: [u8], w: u32, h: u32, crop: bool, mut weights: Weights) -> Picture fails { Fault } {
+    let size = Size { w, h }
+    if w == 0 || h == 0 || size.pixels() > MAX_DECODE_PIXELS { fail Fault.TooLarge }
+    let raster = decode(data, size, crop)?
+    let kept = std.mem.replace<Option<Resampler>>(mut weights.last, .None)
+    let resampler = if move kept is .Some(r) && r.fits(raster.size, size, crop) { r } else { Resampler.new(raster.size, size, crop) }
+    if resampler.copies() {
+        if raster.size == size { return Picture { w, h, pixels: move raster.pixels, opaque: raster.opaque } }
+    } else if !raster.opaque {
+        let all = raster.pixels.view_of_mut()
+        premultiply(mut all)
+    }
+    let pixels: Vec<u8> = Vec.filled(size.pixels() * 4, 0u8)
+    let out = pixels.view_of_mut()
+    resampler.draw(raster.pixels.view_of(), mut out, raster.opaque)
+    weights.last = .Some(move resampler)
+    Picture { w, h, pixels: move pixels, opaque: raster.opaque }
+}

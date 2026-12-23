@@ -1,0 +1,204 @@
+/// Variable fonts: axes, and the item variation stores behind `HVAR`, `MVAR` and `GPOS`.
+namespace font
+
+@derive(Copy)
+priv struct Axes { count: u32, has_weight: bool, weight: u32, min: f32, normal: f32, max: f32 }
+
+priv const NO_AXES: Axes = Axes { count: 0, has_weight: false, weight: 0, min: 400.0, normal: 400.0, max: 400.0 }
+
+/// 1.0 in the 2.14 fixed point of normalized coordinates.
+priv const F2DOT14: f32 = 16384.0
+
+@inline
+priv fn fixed_at(d: [u8], at: u64) -> f32 { u32_at(d, at).to_i32().to_f32() / 65536.0 }
+@inline
+priv fn f2dot14_at(d: [u8], at: u64) -> f32 { i16_at(d, at).to_f32() / F2DOT14 }
+
+priv fn read_axes(fvar: [u8]) -> Axes {
+    let axes = NO_AXES
+    let first = u16_at(fvar, 4).to_u64()
+    let size = u16_at(fvar, 10).to_u64()
+    if size < 20 || first < 16 { return axes }
+    for i in 0..u16_at(fvar, 8).to_u64() {
+        let at = first + i * size
+        if at + size > fvar.len() { break }
+        axes.count += 1
+        if axes.has_weight || !fvar[at..at + 4].eq(b"wght") { continue }
+        let min = fixed_at(fvar, at + 4)
+        let normal = fixed_at(fvar, at + 8)
+        let max = fixed_at(fvar, at + 12)
+        if min > normal || normal > max { continue }
+        axes.has_weight = true
+        axes.weight = i.to_u32()
+        axes.min = min
+        axes.normal = normal
+        axes.max = max
+    }
+    axes
+}
+
+/// Other axes stay at their defaults.
+pub fn Font.coords(f: Font, weight: f32) -> Coords {
+    let values: Vec<f32> = Vec.filled(f.axes.count.to_u64(), 0.0f32)
+    let axes = f.axes
+    if axes.has_weight {
+        // Written so that NaN becomes the default.
+        let w = if weight <= axes.min { axes.min } else if weight >= axes.max { axes.max } else if weight > 0.0 { weight } else { axes.normal }
+        let x = if w < axes.normal {
+            (w - axes.normal) / (axes.normal - axes.min)
+        } else if w > axes.normal {
+            (w - axes.normal) / (axes.max - axes.normal)
+        } else {
+            0.0f32
+        }
+        values[axes.weight.to_u64()] = map_axis(f.table(b"avar"), axes.weight, x)
+    }
+    Coords { values: move values }
+}
+
+/// `avar` version 1: a piecewise linear correction per axis.
+priv fn map_axis(avar: [u8], axis: u32, x: f32) -> f32 {
+    if axis >= u16_at(avar, 6) { return x }
+    let at: u64 = 8
+    for _ in 0..axis.to_u64() { at += 2 + u16_at(avar, at).to_u64() * 4 }
+    let count = u16_at(avar, at).to_u64()
+    if count == 0 || at + 2 + count * 4 > avar.len() { return x }
+    let from = f2dot14_at(avar, at + 2)
+    let to = f2dot14_at(avar, at + 4)
+    if x <= from { return clamp_unit(x - from + to) }
+    for i in 1..count {
+        let next = f2dot14_at(avar, at + 2 + i * 4)
+        let next_to = f2dot14_at(avar, at + 4 + i * 4)
+        if x == next { return clamp_unit(next_to) }
+        if x < next { return clamp_unit(to + (next_to - to) * (x - from) / (next - from)) }
+        from = next
+        to = next_to
+    }
+    clamp_unit(x - from + to)
+}
+
+priv fn clamp_unit(x: f32) -> f32 { std.f32.min(std.f32.max(x, -1.0), 1.0) }
+
+/// Whether these are the coordinates of the outlines as stored, where every delta is 0.
+pub fn Coords.is_default(at: Coords) -> bool {
+    for v in at.values { if v != 0.0 { return false } }
+    true
+}
+
+/// How much of a delta applies at `x`, for a region that starts at `start`, is full at `peak` and
+/// ends at `end`.
+@inline
+priv fn axis_scalar(start: f32, peak: f32, end: f32, x: f32) -> f32 {
+    if peak == 0.0 || x == peak || start > peak || peak > end || (start < 0.0 && end > 0.0) { return 1.0 }
+    if x <= start || x >= end { return 0.0 }
+    if x < peak { (x - start) / (peak - start) } else { (end - x) / (end - peak) }
+}
+
+/// One item's deltas in an item variation store. `count` is 0 for an item the store doesn't have,
+/// like the "no variation" 0xffff, 0xffff.
+@derive(Copy)
+priv struct DeltaRow { regions: u64, deltas: u64, count: u64, wide: u64, long: bool }
+
+priv fn delta_row(store: [u8], outer: u32, inner: u32) -> DeltaRow {
+    let none = DeltaRow { regions: 0, deltas: 0, count: 0, wide: 0, long: false }
+    if outer >= u16_at(store, 6) { return none }
+    let data = u32_at(store, 8 + outer.to_u64() * 4).to_u64()
+    if data == 0 || inner >= u16_at(store, data) { return none }
+    let words = u16_at(store, data + 2)
+    let long = words & 0x8000 != 0
+    let wide = (words & 0x7fff).to_u64()
+    let count = u16_at(store, data + 4).to_u64()
+    if wide > count { return none }
+    let size = (count + wide) * (if long { 2u64 } else { 1u64 })
+    let regions = data + 6
+    let deltas = regions + count * 2 + inner.to_u64() * size
+    if deltas + size > store.len() { return none }
+    DeltaRow { regions, deltas, count, wide, long }
+}
+
+/// The first `wide` deltas of a row are 16 bits and the rest 8, or 32 and 16.
+@inline
+priv fn DeltaRow.delta(r: DeltaRow, store: [u8], i: u64) -> f32 {
+    let value = if r.long {
+        if i < r.wide { u32_at(store, r.deltas + i * 4).to_i32() } else { i16_at(store, r.deltas + (r.wide + i) * 2) }
+    } else {
+        if i < r.wide { i16_at(store, r.deltas + i * 2) } else { u8_at(store, r.deltas + r.wide + i).to_u8().to_i8().to_i32() }
+    }
+    value.to_f32()
+}
+
+priv fn region_scalar(store: [u8], index: u32, at: view Coords) -> f32 {
+    let list = u32_at(store, 2).to_u64()
+    let axis_count = u16_at(store, list).to_u64()
+    if index >= u16_at(store, list + 2) { return 0.0 }
+    let from = list + 4 + index.to_u64() * axis_count * 6
+    if from + axis_count * 6 > store.len() { return 0.0 }
+    let scalar: f32 = 1.0
+    for a in 0..axis_count {
+        let axis = from + a * 6
+        let x = if a < at.values.len() { at.values[a] } else { 0.0f32 }
+        scalar *= axis_scalar(f2dot14_at(store, axis), f2dot14_at(store, axis + 2), f2dot14_at(store, axis + 4), x)
+        if scalar == 0.0 { break }
+    }
+    scalar
+}
+
+/// The delta of an item in an item variation store (`HVAR`, `MVAR`, `GDEF`), in font units; 0 for
+/// one it doesn't have. `store` is the bytes from the store's start to the table's end. For many
+/// items at the same coordinates, take [[region_scalars]] once and use [[store_delta]].
+pub fn Font.item_delta(store: [u8], outer: u32, inner: u32, at: view Coords) -> f32 {
+    let row = delta_row(store, outer, inner)
+    let sum: f32 = 0.0
+    for i in 0..row.count {
+        let scalar = region_scalar(store, u16_at(store, row.regions + i * 2), at)
+        if scalar != 0.0 { sum += row.delta(store, i) * scalar }
+    }
+    sum
+}
+
+/// Appends how much each region of an item variation store applies at `at`.
+pub fn region_scalars(store: [u8], at: view Coords, mut out: Vec<f32>) {
+    for i in 0..u16_at(store, u32_at(store, 2).to_u64() + 2) { out.push(region_scalar(store, i, at)) }
+}
+
+/// [[Font.item_delta]] with the scalars of the store's regions.
+pub fn store_delta(store: [u8], scalars: [f32], outer: u32, inner: u32) -> f32 {
+    let row = delta_row(store, outer, inner)
+    let sum: f32 = 0.0
+    for i in 0..row.count {
+        let slot = u16_at(store, row.regions + i * 2).to_u64()
+        if slot < scalars.len() && scalars[slot] != 0.0 { sum += row.delta(store, i) * scalars[slot] }
+    }
+    sum
+}
+
+/// Row `index` of a delta set index map, as outer and inner indexes; past the end, the last row.
+priv fn delta_index(map: [u8], index: u32) -> (u32, u32) {
+    let format = u8_at(map, 1)
+    let long = u8_at(map, 0) == 1
+    let count = if long { u32_at(map, 2) } else { u16_at(map, 2) }
+    if count == 0 { return (0xffff, 0xffff) }
+    let size = ((format >> 4) & 3) + 1
+    let at = (if long { 6u64 } else { 4u64 }) + std.num.min<u32>(index, count - 1).to_u64() * size.to_u64()
+    let entry: u32 = 0
+    for i in 0..size.to_u64() { entry = (entry << 8) | u8_at(map, at + i) }
+    let bits = (format & 15) + 1
+    (entry >> bits, entry & ((1u32 << bits) - 1))
+}
+
+/// How much wider a glyph is at `at` than in `hmtx`.
+priv fn advance_delta(f: Font, glyph: u32, at: view Coords) -> f32 {
+    if f.hvar == NO_TABLE { return phantom_advance_delta(f, glyph, at) }
+    let hvar = bytes_of(f, f.hvar)
+    let store = tail(hvar, u32_at(hvar, 4))
+    let map = tail(hvar, u32_at(hvar, 8))
+    if map.len() == 0 { return Font.item_delta(store, 0, glyph, at) }
+    let (outer, inner) = delta_index(map, glyph)
+    Font.item_delta(store, outer, inner, at)
+}
+
+/// What an offset inside a table points to; empty for the null offset and past the end.
+priv fn tail(d: [u8], offset: u32) -> [u8] {
+    let from = offset.to_u64()
+    if from == 0 || from > d.len() { d[0..0] } else { d[from..] }
+}

@@ -1,0 +1,136 @@
+/// Ties the packages together: a renderer keeps fonts, a stylesheet, images and glyphs, and draws
+/// one tree at a time.
+namespace platelet
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadTree, TooLarge, RightToLeft }
+
+@derive(Copy, Eq, Show)
+pub enum Format { Png, Raw }
+
+/// The largest image drawn, in device pixels: 64 MB of RGBA.
+pub const MAX_PIXELS: u64 = 16_000_000
+
+/// An `<img>` source and the sizes it has been drawn at.
+priv struct Source { src: Vec<u8>, data: Vec<u8>, natural: base.Size, drawn: Vec<Drawn> }
+priv struct Drawn { crop: bool, picture: picture.Picture }
+
+pub struct Renderer {
+    pub fonts: text.Fonts
+    sheet: css.Sheet
+    sources: Vec<Source>
+    /// Charge decoded variants separately from the compressed images cached by the host.
+    drawn_bytes: u64
+    glyphs: GlyphCache
+    weights: picture.Weights
+    canvas: raster.Canvas
+    /// What the last call produced.
+    pub output: Vec<u8>
+}
+
+pub fn Renderer.new() -> Renderer {
+    Renderer { fonts: text.Fonts.new(), sheet: css.Sheet.parse(b""), sources: [], drawn_bytes: 0, glyphs: GlyphCache.new(), weights: picture.Weights.new(), canvas: raster.Canvas.new(1, 1), output: [] }
+}
+
+/// Registers a TTF or WOFF2 under `family`, or under the name in the file if that is empty.
+pub fn Renderer.add_font(mut r: Renderer, family: str, data: [u8]) fails { font.Error } {
+    let f = font.Font.open(data)?
+    r.fonts.add(family, move f)
+}
+
+pub fn Renderer.set_sheet(mut r: Renderer, text: [u8]) { r.sheet = css.Sheet.parse(text) }
+
+/// The skipped parts of the stylesheet, one per line, go to `output`.
+pub fn Renderer.ignored(mut r: Renderer) {
+    r.output.clear()
+    for line in r.sheet.ignored() {
+        r.output.push_bytes(line)
+        r.output.push('\n')
+    }
+}
+
+/// Provides the bytes of `<img src>`. A picture that can't be read is drawn as nothing.
+pub fn Renderer.add_image(mut r: Renderer, src: [u8], data: [u8]) {
+    let size = try picture.natural_size(data)
+    let (w, h) = size.unwrap_or((0u32, 0u32))
+    let owned: Vec<u8> = []
+    if w != 0 { owned.push_bytes(data) }
+    let name: Vec<u8> = []
+    name.push_bytes(src)
+    let source = Source { src: move name, data: move owned, natural: base.Size { w: w.to_f32(), h: h.to_f32() }, drawn: [] }
+    if r.source_of(src) is .Some(i) {
+        for d in r.sources[i].drawn { r.drawn_bytes -= d.picture.pixels.len() + 64 }
+        r.sources[i] = move source
+    } else { r.sources.push(move source) }
+}
+
+pub fn Renderer.clear_images(mut r: Renderer) {
+    r.sources.clear()
+    r.drawn_bytes = 0
+}
+
+priv fn Renderer.source_of(r: Renderer, src: [u8]) -> Option<u64> {
+    if src.len() == 0 { return .None }
+    for i in 0..r.sources.len() { if r.sources[i].src.view_of().eq(src) { return .Some(i) } }
+    .None
+}
+
+/// Characters of `wire` that no font has go to `output`, as little-endian u32s.
+pub fn Renderer.missing(mut r: Renderer, wire: [u8]) fails { Error } {
+    r.output.clear()
+    let tree = css.Tree.read(wire) catch { _ => fail Error.BadTree }
+    let all: Vec<u8> = []
+    for n in tree.nodes { if n.kind == .Text { all.push_bytes(tree.of(n.text)) } }
+    for ch in r.fonts.missing(all.view_of()) {
+        for i in 0..4u32 { r.output.push(((ch >> (i * 8)) & 255).to_u8()) }
+    }
+}
+
+/// Draws a tree in the wire format of [[css.Tree.read]] on `w` x `h` device pixels, `scale` of
+/// them per CSS pixel. The file, or straight RGBA8 for `.Raw`, goes to `output`.
+pub fn Renderer.render(mut r: Renderer, wire: [u8], w: u32, h: u32, scale: f32, format: Format) fails { Error } {
+    r.output.clear()
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > MAX_PIXELS || !(scale > 0.0 && scale <= 16.0) { fail Error.TooLarge }
+    let tree = css.Tree.read(wire) catch { _ => fail Error.BadTree }
+    let sources: Vec<Option<u64>> = Vec.with_capacity(tree.nodes.len())
+    let natural: Vec<base.Size> = Vec.with_capacity(tree.nodes.len())
+    for n in tree.nodes {
+        if n.kind == .Text {
+            if text.needs_bidi(tree.of(n.text)) { fail Error.RightToLeft }
+            sources.push(.None)
+        } else {
+            sources.push(r.source_of(tree.of(n.src)))
+        }
+        natural.push(if sources[sources.len() - 1] is .Some(i) { r.sources[i].natural } else { base.Size { w: 0.0, h: 0.0 } })
+    }
+    let viewport = base.Size { w: w.to_f32() / scale, h: h.to_f32() / scale }
+    let styles = r.sheet.compute(tree, viewport)
+    let boxes = layout.layout(tree, styles, natural.view_of(), r.fonts, viewport)
+    if r.canvas.w == w && r.canvas.h == h {
+        let all = r.canvas.pixels.view_of_mut()
+        std.slice.fill<u8>(mut all, 0u8)
+    } else {
+        r.canvas = raster.Canvas.new(w, h)
+    }
+    r.paint(tree, styles, boxes, sources.view_of(), scale)
+    let opaque = r.canvas.is_opaque()
+    match format {
+        .Png => png.encode(r.canvas.pixels.view_of(), w, h, opaque, mut r.output),
+        .Raw => {
+            r.output.push_bytes(r.canvas.pixels.view_of())
+            if !opaque {
+                let all = r.output.view_of_mut()
+                straighten(mut all)
+            }
+        },
+    }
+}
+
+/// Premultiplied to straight alpha.
+priv fn straighten(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        let a = pixels[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for k in 0..3u64 { pixels[i * 4 + k] = std.num.min<u32>((pixels[i * 4 + k].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}

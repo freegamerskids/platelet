@@ -1,0 +1,473 @@
+/// Flexbox, following the algorithm in section 9 of the specification.
+namespace layout
+
+/// A flex item. Sizes are of border boxes, "main" and "cross" as in the specification.
+@derive(Copy)
+priv struct Item {
+    b: u32
+    /// Flex base size, and that within the limits.
+    flex_base: f32
+    hypothetical: f32
+    min: f32
+    max: f32
+    /// Main size, once flexed.
+    main: f32
+    /// Main size and margin that don't shrink.
+    pad: f32
+    grow: f32
+    shrink: f32
+    frozen: bool
+    /// Whether percentages in it may refer to its main size.
+    definite: bool
+    main_start: f32
+    main_end: f32
+    cross_start: f32
+    cross_end: f32
+    auto_main_start: bool
+    auto_main_end: bool
+    auto_cross_start: bool
+    auto_cross_end: bool
+    align: css.Align
+    /// Cross size: the given or stretched one, [[UNKNOWN]] if the content decides.
+    cross: f32
+    /// `auto`, so that `stretch` applies.
+    cross_auto: bool
+    /// The cross size that percentages in it refer to, or [[UNKNOWN]].
+    cross_basis: f32
+    cross_min: f32
+    cross_max: f32
+    /// From the outer top edge.
+    ascent: f32
+}
+
+@derive(Copy)
+priv struct Line { from: u64, to: u64, cross: f32, at: f32
+    /// Whether items share a baseline, and how far they reach to both sides of it.
+    shared: bool
+    ascent: f32
+    descent: f32 }
+
+/// The flex base size, limits and margins of `c`. `block` is what percentages refer to,
+/// `line` the content box's cross size if there is one line and it is known.
+priv fn flex_item(mut e: Engine, c: u32, parent: Props, block: base.Size, line: f32) -> Item {
+    let p = e.frames[c].p
+    let pad = e.frames[c].pad
+    let image = e.frames[c].kind is .Image
+    let column = vertical(parent)
+    let m = margins_of(p, block.w)
+    let align = own_align(p, parent)
+    let main_pad = if column { down(pad) } else { across(pad) }
+    let cross_pad = if column { across(pad) } else { down(pad) }
+    let main_size = if column { block.h } else { block.w }
+    let cross_size = if column { block.w } else { block.h }
+    let main_len = if column { p.height } else { p.width }
+    let min_len = if column { p.min_height } else { p.min_width }
+    let i = Item {
+        b: c, flex_base: 0.0, hypothetical: 0.0, min: 0.0, max: 0.0, main: 0.0, pad: main_pad
+        grow: p.grow, shrink: p.shrink, frozen: false, definite: false
+        main_start: if column { m.top } else { m.left }, main_end: if column { m.bottom } else { m.right }
+        cross_start: if column { m.left } else { m.top }, cross_end: if column { m.right } else { m.bottom }
+        auto_main_start: if column { p.margin.top.auto } else { p.margin.left.auto }
+        auto_main_end: if column { p.margin.bottom.auto } else { p.margin.right.auto }
+        auto_cross_start: if column { p.margin.left.auto } else { p.margin.top.auto }
+        auto_cross_end: if column { p.margin.right.auto } else { p.margin.bottom.auto }
+        align
+        cross: border_size(p, if column { p.width } else { p.height }, cross_size, cross_pad)
+        cross_auto: false, cross_basis: UNKNOWN
+        cross_min: border_min(p, if column { p.min_width } else { p.min_height }, cross_size, cross_pad)
+        cross_max: border_max(p, if column { p.max_width } else { p.max_height }, cross_size, cross_pad)
+        ascent: 0.0
+    }
+    i.max = border_max(p, if column { p.max_height } else { p.max_width }, main_size, main_pad)
+    let given = border_size(p, main_len, main_size, main_pad)
+
+    i.cross_auto = if column { p.width.auto } else { p.height.auto }
+    if i.cross >= 0.0 { i.cross = within(i.cross, i.cross_min, i.cross_max) }
+    else if stretches(i) && line >= 0.0 {
+        i.cross = within(line - i.cross_start - i.cross_end, i.cross_min, i.cross_max)
+    }
+    i.cross_basis = i.cross
+    if !column { set_inner_height(mut e, c, if p.height.auto && i.cross >= 0.0 { larger(i.cross - cross_pad, 0.0) } else { UNKNOWN }) }
+    // The width a column's item has while its height is measured.
+    let width = UNKNOWN
+    if column {
+        width = i.cross
+        if width < 0.0 {
+            let fixed = if given >= 0.0 { given } else { border_size(p, p.basis, main_size, main_pad) }
+            if image {
+                width = image_size(p, pad, UNKNOWN, fixed, base.Size { w: i.cross_min, h: border_min(p, min_len, main_size, main_pad) }, base.Size { w: i.cross_max, h: i.max }).w
+            } else if p.ratio > 0.0 && fixed >= 0.0 { width = within(width_by_ratio(mut e, c, pad, fixed), i.cross_min, i.cross_max) }
+            else {
+                let r = widths(mut e, c)
+                width = within(within(block.w - i.cross_start - i.cross_end, r.min + cross_pad, r.max + cross_pad), i.cross_min, i.cross_max)
+            }
+        }
+    }
+
+    // What the content and the aspect ratio want.
+    let known = i.cross >= 0.0 && p.ratio > 0.0
+    let by_ratio = if !known { UNKNOWN } else if column { height_for(p, pad, i.cross) } else { width_for(p, pad, i.cross) }
+    let basis = border_size(p, p.basis, main_size, main_pad)
+    if p.basis.auto { basis = given }
+    i.definite = basis >= 0.0 || main_size >= 0.0 || p.ratio > 0.0
+    if basis >= 0.0 { i.flex_base = basis }
+    else if known { i.flex_base = by_ratio }
+    else if column { i.flex_base = if p.ratio > 0.0 { height_for(p, pad, width) } else { content_height(mut e, c, width, UNKNOWN) } }
+    else if image {
+        i.flex_base = image_size(p, pad, UNKNOWN, i.cross, base.Size { w: 0.0, h: i.cross_min }, base.Size { w: LIMIT, h: i.cross_max }).w
+    } else {
+        i.flex_base = widths(mut e, c).max + main_pad
+        if p.ratio > 0.0 {
+            let (lo, hi) = ratio_limits(p, pad, i, false)
+            i.flex_base = within(i.flex_base, lo, hi)
+        }
+    }
+
+    if !min_len.auto { i.min = border_min(p, min_len, main_size, main_pad) }
+    else if p.clip { i.min = main_pad }
+    else {
+        // The automatic minimum: the content's, unless a smaller size is asked for.
+        let least = if image {
+            if known { by_ratio }
+            else {
+                let min = if column { base.Size { w: i.cross_min, h: 0.0 } } else { base.Size { w: 0.0, h: i.cross_min } }
+                let max = if column { base.Size { w: i.cross_max, h: LIMIT } } else { base.Size { w: LIMIT, h: i.cross_max } }
+                let size = image_size(p, pad, UNKNOWN, UNKNOWN, min, max)
+                if column { size.h } else { size.w }
+            }
+        } else {
+            let v = if column { content_height(mut e, c, width, if p.ratio > 0.0 { height_for(p, pad, width) } else { UNKNOWN }) } else { widths(mut e, c).min + main_pad }
+            if known { v = larger(v, by_ratio) } else if column && p.ratio > 0.0 { v = larger(v, height_for(p, pad, width)) }
+            if p.ratio > 0.0 {
+                let (lo, hi) = ratio_limits(p, pad, i, column)
+                v = within(v, lo, hi)
+            }
+            v
+        }
+        if given >= 0.0 { least = smaller(least, given) }
+        i.min = larger(smaller(least, i.max), main_pad)
+    }
+    i.max = larger(i.max, i.min)
+    i.hypothetical = within(i.flex_base, i.min, i.max)
+    i.main = i.hypothetical
+    // An image or box with an aspect ratio takes the rest from its flexed size.
+    if column && i.cross < 0.0 && !(p.ratio > 0.0) { i.cross = width }
+    i
+}
+
+/// What the limits of the cross size mean for the main size, by the aspect ratio.
+priv fn ratio_limits(p: Props, pad: css.Edges<f32>, i: Item, column: bool) -> (f32, f32) {
+    if !column { return width_limits(p, pad, i.cross_min, i.cross_max) }
+    (height_for(p, pad, i.cross_min), if i.cross_max < LIMIT { height_for(p, pad, i.cross_max) } else { LIMIT })
+}
+
+@inline
+priv fn on_baseline(i: Item) -> bool { i.align is .Baseline && !i.auto_cross_start && !i.auto_cross_end }
+@inline
+priv fn stretches(i: Item) -> bool { i.align is .Stretch && i.cross_auto && !i.auto_cross_start && !i.auto_cross_end }
+@inline
+priv fn outer(i: Item, main: f32) -> f32 { main + i.main_start + i.main_end }
+
+/// Resolves the flexible lengths of `e.items[from..to]` (section 9.7). `space` is without gaps.
+priv fn flex_line(mut e: Engine, from: u64, to: u64, space: f32) {
+    let sum: f32 = 0.0
+    for k in from..to { sum += outer(e.items[k], e.items[k].hypothetical) }
+    let growing = sum < space
+    let initial = space
+    for k in from..to {
+        let i = e.items[k]
+        let factor = if growing { i.grow } else { i.shrink }
+        let stuck = factor <= 0.0 || (growing && i.flex_base > i.hypothetical) || (!growing && i.flex_base < i.hypothetical)
+        e.items[k].frozen = stuck
+        e.items[k].main = if stuck { i.hypothetical } else { i.flex_base }
+        initial -= outer(i, e.items[k].main)
+    }
+    // Every round freezes an item. Real lines take one or two; the limit is for hostile ones.
+    for round in 0..64 {
+        let free = space
+        let factors: f32 = 0.0
+        let scaled: f32 = 0.0
+        let open = false
+        for k in from..to {
+            let i = e.items[k]
+            free -= outer(i, if i.frozen { i.main } else { i.flex_base })
+            if !i.frozen {
+                open = true
+                factors += if growing { i.grow } else { i.shrink }
+                scaled += i.shrink * larger(i.flex_base - i.pad, 0.0)
+            }
+        }
+        if !open { return }
+        if factors < 1.0 {
+            let part = initial * factors
+            if part.abs() < free.abs() { free = part }
+        }
+        let violation: f32 = 0.0
+        for k in from..to {
+            let i = e.items[k]
+            if i.frozen { continue }
+            let size = i.flex_base
+            if growing { if free > 0.0 { size += free * (i.grow / factors) } }
+            else if free < 0.0 && scaled > 0.0 { size += free * (i.shrink * larger(i.flex_base - i.pad, 0.0) / scaled) }
+            size = clean(size)
+            e.items[k].main = within(size, i.min, i.max)
+            violation += e.items[k].main - size
+        }
+        for k in from..to {
+            let i = e.items[k]
+            if i.frozen { continue }
+            // Which limit was hit shows in where the size ended up.
+            e.items[k].frozen = round == 63 || violation == 0.0 || (violation > 0.0 && i.main == i.min) || (violation < 0.0 && i.main == i.max)
+        }
+    }
+}
+
+/// The items' cross sizes and their line's. `line` is the size of a single line, if known.
+priv fn flex_cross(mut e: Engine, given: Line, column: bool, line: f32) -> Line {
+    let l = given
+    let shared: u64 = 0
+    for k in l.from..l.to {
+        let i = e.items[k]
+        if i.cross < 0.0 {
+            let p = e.frames[i.b].p
+            let pad = e.frames[i.b].pad
+            if column { i.cross = within(width_by_ratio(mut e, i.b, pad, i.main), i.cross_min, i.cross_max) }
+            else if p.ratio > 0.0 || e.frames[i.b].kind is .Image {
+                i.cross = if p.ratio > 0.0 { height_by_ratio(mut e, i.b, i.main, i.cross_min, i.cross_max) }
+                    else { within(p.natural.h + down(pad), i.cross_min, i.cross_max) }
+                i.cross_basis = if p.ratio > 0.0 { within(height_for(p, pad, i.main), i.cross_min, i.cross_max) } else { i.cross }
+            } else {
+                i.cross = run(mut e, i.b, by_content(i.main, i.cross_min, i.cross_max), false).h
+            }
+            e.items[k] = i
+        }
+        if on_baseline(i) { shared += 1 }
+    }
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    let most: f32 = 0.0
+    for k in l.from..l.to {
+        let i = e.items[k]
+        let tall = i.cross + i.cross_start + i.cross_end
+        if shared > 1 && on_baseline(i) {
+            i.ascent = i.cross_start
+            // In a column the baseline is the left edge.
+            if !column {
+                run(mut e, i.b, item_space(i, column), true)
+                let v = baseline(e, i.b)
+                i.ascent += if v < 0.0 { i.cross } else { v }
+            }
+            e.items[k].ascent = i.ascent
+            above = larger(above, i.ascent)
+            below = larger(below, tall - i.ascent)
+        } else { most = larger(most, tall) }
+    }
+    l.shared = shared > 1
+    l.ascent = above
+    l.descent = below
+    l.cross = if line >= 0.0 { line } else { larger(most, above + below) }
+    l
+}
+
+/// The space an item is laid out in, by its final sizes.
+priv fn item_space(i: Item, column: bool) -> Space {
+    if column { return Space { basis: if i.definite { i.main } else { UNKNOWN }, ..exactly(i.cross, i.main) } }
+    if i.cross_basis >= 0.0 { Space { basis: i.cross_basis, ..exactly(i.main, i.cross) } }
+    else { by_content(i.main, i.cross_min, i.cross_max) }
+}
+
+/// Returns the border box height.
+priv fn flex(mut e: Engine, b: u32, space: Space, place: bool) -> f32 {
+    let p = e.frames[b].p
+    let pad = e.frames[b].pad
+    let column = vertical(p)
+    let single = p.wrap is .NoWrap
+    let inner = base.Size { w: larger(space.w - across(pad), 0.0), h: if space.h >= 0.0 { larger(space.h - down(pad), 0.0) } else { UNKNOWN } }
+    let block = base.Size { w: inner.w, h: if space.basis >= 0.0 { larger(space.basis - down(pad), 0.0) } else { UNKNOWN } }
+    let least = larger(space.min - down(pad), 0.0)
+    let most = larger(space.max - down(pad), 0.0)
+    let gap = if column { length(p.row_gap, block.h) } else { length(p.column_gap, block.w) }
+    let cross_gap = if column { length(p.column_gap, block.w) } else { length(p.row_gap, block.h) }
+    gap = larger(gap, 0.0)
+    cross_gap = larger(cross_gap, 0.0)
+
+    let start = e.items.len()
+    let first_line = e.lines.len()
+    let known_line = if !single { UNKNOWN } else if column { block.w } else if block.h >= 0.0 { inner.h } else { UNKNOWN }
+    let c = e.frames[b].first
+    while c != NIL {
+        if e.frames[c].p.position != css.Position.Absolute {
+            set_padding(mut e, c, inner.w)
+            let i = flex_item(mut e, c, p, block, known_line)
+            e.items.push(i)
+        }
+        c = e.frames[c].next
+    }
+    let end = e.items.len()
+
+    // Lines.
+    let limit = if single { LIMIT } else if !column { inner.w } else if inner.h >= 0.0 { inner.h } else { most }
+    let longest: f32 = 0.0
+    let from = start
+    let used: f32 = 0.0
+    for k in start..end {
+        let size = outer(e.items[k], e.items[k].hypothetical)
+        if k > from {
+            if !single && used + gap + size > limit + UNIT {
+                e.lines.push(Line { from, to: k, cross: 0.0, at: 0.0, shared: false, ascent: 0.0, descent: 0.0 })
+                longest = larger(longest, used)
+                from = k
+                used = 0.0
+            } else { used += gap }
+        }
+        used += size
+    }
+    if end > from { e.lines.push(Line { from, to: end, cross: 0.0, at: 0.0, shared: false, ascent: 0.0, descent: 0.0 }) }
+    longest = larger(longest, used)
+    let end_line = e.lines.len()
+    let count = end_line - first_line
+
+    let main_size = if !column { inner.w } else if inner.h >= 0.0 { inner.h } else { within(longest, least, most) }
+    let line_size = if !single { UNKNOWN } else if column { inner.w } else { inner.h }
+    let crosses: f32 = 0.0
+    if !column || place {
+        for n in first_line..end_line {
+            let l = e.lines[n]
+            let gaps = gap * (l.to - l.from - 1).to_f32()
+            flex_line(mut e, l.from, l.to, main_size - gaps)
+            l = flex_cross(mut e, l, column, line_size)
+            if single && !column && inner.h < 0.0 { l.cross = within(l.cross, least, most) }
+            e.lines[n] = l
+            crosses += l.cross
+        }
+    }
+    if count > 1 { crosses += cross_gap * (count - 1).to_f32() }
+    let cross_size = if column { inner.w } else if inner.h >= 0.0 { inner.h } else { within(crosses, least, most) }
+    let height = if column { main_size } else { cross_size } + down(pad)
+    if place {
+        let free = cross_size - crosses
+        let stretch = p.align_content is .Normal | .Stretch | .Auto
+        let (at, between) = spread(if single { css.Align.Start } else { p.align_content }, free, count, p.wrap is .WrapReverse)
+        let more = if !single && stretch && free > 0.0 && count > 0 { free / count.to_f32() } else { 0.0 }
+        for n in first_line..end_line {
+            e.lines[n].cross += more
+            e.lines[n].at = at
+            at += e.lines[n].cross + cross_gap + between
+            flex_place(mut e, b, e.lines[n], main_size, cross_size, gap)
+        }
+    }
+    e.items.truncate(start)
+    e.lines.truncate(first_line)
+    height
+}
+
+/// Final positions of a line's items.
+priv fn flex_place(mut e: Engine, b: u32, l: Line, main_size: f32, cross_size: f32, gap: f32) {
+    let p = e.frames[b].p
+    let pad = e.frames[b].pad
+    let column = vertical(p)
+    let reverse = p.direction is .RowReverse | .ColumnReverse
+    let flipped = p.wrap is .WrapReverse
+    let count = l.to - l.from
+    let free = main_size - gap * (count - 1).to_f32()
+    let autos: u64 = 0
+    for k in l.from..l.to {
+        let i = e.items[k]
+        free -= outer(i, i.main)
+        if i.auto_main_start { autos += 1 }
+        if i.auto_main_end { autos += 1 }
+    }
+    let share = if autos > 0 && free > 0.0 { free / autos.to_f32() } else { 0.0 }
+    let (at, between) = spread(if autos > 0 && free > 0.0 { css.Align.Start } else { p.justify_content }, free, count, reverse)
+    for k in l.from..l.to {
+        let i = e.items[k]
+        if stretches(i) {
+            i.cross = within(l.cross - i.cross_start - i.cross_end, i.cross_min, i.cross_max)
+            i.cross_basis = i.cross
+        }
+        run(mut e, i.b, item_space(i, column), true)
+        let before = if reverse { i.main_end } else { i.main_start }
+        let after = if reverse { i.main_start } else { i.main_end }
+        if if reverse { i.auto_main_end } else { i.auto_main_start } { before += share }
+        if if reverse { i.auto_main_start } else { i.auto_main_end } { after += share }
+        let main = at + before
+        at = main + i.main + after + gap + between
+        if reverse { main = main_size - main - i.main }
+
+        let room = l.cross - i.cross - i.cross_start - i.cross_end
+        let line_at = if flipped { cross_size - l.at - l.cross } else { l.at }
+        let align = i.align
+        // `flex-start` is at the bottom of the line with `wrap-reverse`.
+        if flipped { align = match align { .Start | .Stretch | .Baseline => .End, .End => .Start, _ => align } }
+        let cross = line_at + i.cross_start + if l.shared && on_baseline(i) {
+            l.ascent - i.ascent + if flipped { l.cross - l.ascent - l.descent } else { 0.0 }
+        } else { nudge(align, room, i.auto_cross_start, i.auto_cross_end) }
+        e.frames[i.b].x = pad.left + if column { cross } else { main }
+        e.frames[i.b].y = pad.top + if column { main } else { cross }
+    }
+}
+
+/// Content widths of a flex container (section 9.9).
+priv fn flex_widths(mut e: Engine, b: u32) -> Range {
+    let p = e.frames[b].p
+    let column = vertical(p)
+    let gap = if column { 0.0 } else { larger(offset(p.column_gap, UNKNOWN), 0.0) }
+    let height = inner_height(e, b)
+    let r = Range { min: 0.0, max: 0.0 }
+    let count: u64 = 0
+    let c = e.frames[b].first
+    while c != NIL {
+        let q = e.frames[c].p
+        if q.position is .Absolute { c = e.frames[c].next; continue }
+        let line = UNKNOWN
+        let m = margins_of(q, UNKNOWN)
+        if height >= 0.0 && !column && p.wrap is .NoWrap && own_align(q, p) is .Stretch && !q.margin.top.auto && !q.margin.bottom.auto {
+            line = larger(height - down(m), 0.0)
+        }
+        if column {
+            let one = contribution(mut e, c, UNKNOWN, height)
+            r = Range { min: larger(r.min, one.min), max: larger(r.max, one.max) }
+        } else if p.wrap is .NoWrap {
+            let one = flex_contribution(mut e, c, line, height)
+            r = Range { min: r.min + one.min + across(m), max: r.max + one.max + across(m) }
+        } else {
+            let one = flex_contribution(mut e, c, line, height)
+            // With several lines, Chrome takes the smallest width as if the items couldn't flex.
+            r = Range { min: larger(r.min, contribution(mut e, c, line, height).min), max: r.max + one.max + across(m) }
+        }
+        count += 1
+        c = e.frames[c].next
+    }
+    if count > 1 {
+        let gaps = gap * (count - 1).to_f32()
+        r.max += gaps
+        if p.wrap is .NoWrap { r.min += gaps }
+    }
+    r
+}
+
+/// The widths of an item in a row: its own, held to the flex base size in the directions it
+/// can't flex.
+priv fn flex_contribution(mut e: Engine, c: u32, height: f32, block: f32) -> Range {
+    let p = e.frames[c].p
+    let pad = across(padding_of(p, UNKNOWN))
+    let r = wanted_widths(mut e, c, height, block)
+    let given = border_size(p, p.width, UNKNOWN, pad)
+    let basis = border_size(p, p.basis, UNKNOWN, pad)
+    if p.basis.auto { basis = given }
+    let content = basis < 0.0
+    if content { basis = r.max }
+    let hi = border_max(p, p.max_width, UNKNOWN, pad)
+    let lo = pad
+    if !p.min_width.auto { lo = border_min(p, p.min_width, UNKNOWN, pad) }
+    else if !p.clip {
+        lo = if e.frames[c].kind is .Image { r.min } else { widths(mut e, c).min + pad }
+        if given >= 0.0 { lo = smaller(lo, given) }
+        lo = smaller(lo, hi)
+    }
+    let min = r.min
+    let max = r.max
+    if p.grow <= 0.0 { min = smaller(min, basis); max = smaller(max, basis) }
+    if p.shrink <= 0.0 && !content { min = larger(min, basis); max = larger(max, basis) }
+    Range { min: within(min, lo, hi), max: within(max, lo, hi) }
+}

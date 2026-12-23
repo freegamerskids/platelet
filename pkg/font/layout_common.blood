@@ -1,0 +1,729 @@
+/// What `GSUB` and `GPOS` share: feature lists, coverage, glyph classes, matching glyphs around the current one,
+/// and contextual lookups. Follows HarfBuzz where the OpenType specification leaves room.
+///
+/// Offsets are positions in the table; 0 stands for a missing subtable, which covers nothing.
+namespace font
+
+priv const NOT_FOUND: u64 = 0xffff_ffff_ffff
+/// Longest sequence a rule or ligature may match.
+priv const MAX_MATCH: u64 = 64
+/// How deep contextual lookups may nest.
+priv const MAX_NESTING: u32 = 16
+
+// The low half of `Slot.props` has the layout of lookup flags, so that `props & flag` tells what to ignore.
+priv const IS_BASE: u32 = 0x2
+priv const IS_LIGATURE: u32 = 0x4
+priv const IS_MARK: u32 = 0x8
+priv const IGNORE_CLASSES: u32 = 0xe
+priv const USE_MARK_SET: u32 = 0x10
+priv const ATTACHMENT_CLASS: u32 = 0xff00
+/// Came out of a multiple substitution.
+priv const IS_MULTIPLIED: u32 = 0x1_0000
+/// An invisible character that is still as the text had it.
+priv const IS_INVISIBLE: u32 = 0x2_0000
+priv const IS_NON_JOINER: u32 = 0x4_0000
+priv const IS_JOINER: u32 = 0x8_0000
+/// Invisible, but seen by substitutions.
+priv const IS_HIDDEN: u32 = 0x10_0000
+priv const KEPT_PROPS: u32 = 0xffff_0000
+
+/// Marks `Slot.lig` of a ligature itself; the low bits then count its components.
+priv const LIG_ITSELF: u32 = 0x80
+priv const LIG_NUMBER: u32 = 0x7f
+
+/// A glyph while shaping.
+@derive(Copy)
+priv struct Slot {
+    id: u32
+    cluster: u32
+    /// Glyph class and `IS_*` bits.
+    props: u32
+    /// `serial << 8 | component` of the ligature this is, or of the one it was matched within, so that a mark finds
+    /// its component.
+    lig: u32
+}
+
+@derive(Copy)
+priv struct Place {
+    advance: f32
+    dx: f32
+    dy: f32
+    /// How many glyphs back the one is that this mark sits on; 0 for none.
+    back: u32
+}
+
+/// The table being applied, and what `GDEF` says about its glyphs.
+priv struct Tables {
+    t: [u8]
+    gdef: [u8]
+    classes: u64
+    attach_classes: u64
+    mark_sets: u64
+    store: [u8]
+    is_gpos: bool
+}
+
+/// A subtable that covers some glyph of the text.
+@derive(Copy)
+priv struct Subtable { kind: u32, at: u64, first: u32, last: u32 }
+
+/// `slots` is one buffer with a gap: glyphs before `out` are done, those from `next` on are still to do. Rules look
+/// back in the first part and ahead in the second, so a substitution never shifts the rest of the text. `GPOS` keeps
+/// the gap closed, and `places` parallel to `slots`.
+priv struct Shaper {
+    slots: Vec<Slot>
+    out: u64
+    next: u64
+    places: Vec<Place>
+    /// Hashes of all glyph ids the text has had, to pass over lookups that can't match.
+    seen: Vec<u64>
+    subtables: Vec<Subtable>
+    /// Of the lookup being applied. The upper half is the mark filtering set.
+    flag: u32
+    /// Whether the lookup looks past zero width joiners.
+    past_joiners: bool
+    /// Steps left before shaping gives up on a hostile font.
+    work: u64
+    max_len: u64
+    serial: u32
+    /// The last base found for a mark, and up to where the search for it got.
+    base: u64
+    base_until: u64
+    /// Of the regions in `GDEF`'s variation store; empty at the default weight.
+    scalars: Vec<f32>
+}
+
+/// Where an offset at `at`, relative to `base`, points.
+@inline
+priv fn child(t: [u8], base: u64, at: u64) -> u64 {
+    let offset = u16_at(t, at)
+    if offset == 0 { 0 } else { base + offset.to_u64() }
+}
+
+@inline
+priv fn count_at(t: [u8], at: u64) -> u64 { u16_at(t, at).to_u64() }
+
+/// The glyph's index in a coverage table.
+priv fn coverage_index(t: [u8], at: u64, glyph: u32) -> u64 {
+    if at == 0 { return NOT_FOUND }
+    let format = u16_at(t, at)
+    let lo: u64 = 0
+    let hi = count_at(t, at + 2)
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let found = u16_at(t, at + 4 + mid * 2)
+            if found == glyph { return mid }
+            if found < glyph { lo = mid + 1 } else { hi = mid }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let range = at + 4 + mid * 6
+            let first = u16_at(t, range)
+            if glyph < first { hi = mid }
+            else if glyph > u16_at(t, range + 2) { lo = mid + 1 }
+            else { return count_at(t, range + 4) + (glyph - first).to_u64() }
+        }
+    }
+    NOT_FOUND
+}
+
+/// The glyph's class in a class definition table, 0 if it isn't listed.
+priv fn class_in(t: [u8], at: u64, glyph: u32) -> u32 {
+    if at == 0 { return 0 }
+    let format = u16_at(t, at)
+    if format == 1 {
+        let first = u16_at(t, at + 2)
+        if glyph < first || glyph - first >= u16_at(t, at + 4) { return 0 }
+        return u16_at(t, at + 6 + (glyph - first).to_u64() * 2)
+    }
+    if format != 2 { return 0 }
+    let lo: u64 = 0
+    let hi = count_at(t, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let range = at + 4 + mid * 6
+        if glyph < u16_at(t, range) { hi = mid }
+        else if glyph > u16_at(t, range + 2) { lo = mid + 1 }
+        else { return u16_at(t, range + 4) }
+    }
+    0
+}
+
+/// `GDEF`'s class of a glyph as `Slot.props`.
+priv fn class_props(x: Tables, glyph: u32) -> u32 {
+    match class_in(x.gdef, x.classes, glyph) {
+        1 => IS_BASE,
+        2 => IS_LIGATURE,
+        3 => IS_MARK | ((class_in(x.gdef, x.attach_classes, glyph) & 0xff) << 8),
+        _ => 0,
+    }
+}
+
+priv fn tables_of(gdef: [u8], t: [u8], is_gpos: bool) -> Tables {
+    let minor = if u16_at(gdef, 0) == 1 { u16_at(gdef, 2) } else { 0 }
+    let store = if minor >= 3 { u32_at(gdef, 14).to_u64() } else { 0 }
+    Tables {
+        t, gdef, is_gpos,
+        classes: child(gdef, 0, 4),
+        attach_classes: child(gdef, 0, 10),
+        mark_sets: if minor >= 2 { child(gdef, 0, 12) } else { 0 },
+        store: if store == 0 || store >= gdef.len() { gdef[0..0] } else { gdef[store..gdef.len()] },
+    }
+}
+
+/// Takes `n` steps off the budget; false once it is spent.
+@inline
+priv fn use_work(mut s: Shaper, n: u64) -> bool {
+    if s.work <= n {
+        s.work = 0
+        return false
+    }
+    s.work -= n
+    true
+}
+
+@inline
+priv fn mark_seen(mut s: Shaper, glyph: u32) {
+    let bit = (glyph & 63).to_u64()
+    s.seen[((glyph >> 6) & 63).to_u64()] |= 1u64 << bit
+}
+
+@inline
+priv fn was_seen(s: Shaper, glyph: u32) -> bool {
+    let bit = (glyph & 63).to_u64()
+    (s.seen[((glyph >> 6) & 63).to_u64()] >> bit) & 1 != 0
+}
+
+// Matching
+
+/// Whether the current lookup's flags pass over the glyph.
+@inline
+priv fn is_ignored(x: Tables, slot: Slot, flag: u32) -> bool {
+    if slot.props & flag & IGNORE_CLASSES != 0 { return true }
+    if slot.props & IS_MARK == 0 || flag & (USE_MARK_SET | ATTACHMENT_CLASS) == 0 { return false }
+    if flag & USE_MARK_SET != 0 { return !in_mark_set(x, flag >> 16, slot.id) }
+    slot.props & ATTACHMENT_CLASS != flag & ATTACHMENT_CLASS
+}
+
+priv fn in_mark_set(x: Tables, set: u32, glyph: u32) -> bool {
+    if x.mark_sets == 0 || set >= u16_at(x.gdef, x.mark_sets + 2) { return false }
+    let offset = u32_at(x.gdef, x.mark_sets + 4 + set.to_u64() * 4)
+    offset != 0 && coverage_index(x.gdef, x.mark_sets + offset.to_u64(), glyph) != NOT_FOUND
+}
+
+/// `.Maybe` is for invisible characters: matched if a rule names them, else passed over.
+@derive(Copy, Eq)
+priv enum Counts { No, Maybe, Yes }
+
+/// Whether the glyph takes part in matching; `around` for glyphs before and after a rule's input.
+@inline
+priv fn counts(s: Shaper, x: Tables, slot: Slot, flag: u32, around: bool) -> Counts {
+    if is_ignored(x, slot, flag) { return .No }
+    if slot.props & IS_INVISIBLE == 0 { return .Yes }
+    if slot.props & IS_NON_JOINER != 0 && !x.is_gpos && !around { return .Yes }
+    if slot.props & IS_JOINER != 0 && !s.past_joiners && !around { return .Yes }
+    if slot.props & IS_HIDDEN != 0 && !x.is_gpos { return .Yes }
+    .Maybe
+}
+
+/// What a rule compares its values with.
+@derive(Copy, Eq)
+priv enum Compare { Any, Glyphs, Classes, Coverages }
+
+/// A list of `count` values at `at`. `base` is the class definition or what coverage offsets are relative to.
+@derive(Copy)
+priv struct Pattern { by: Compare, base: u64, at: u64, count: u64 }
+
+priv const ANY_GLYPH: Pattern = Pattern { by: .Any, base: 0, at: 0, count: 1 }
+
+@inline
+priv fn matches(t: [u8], p: Pattern, i: u64, glyph: u32) -> bool {
+    match p.by {
+        .Any => false,
+        .Glyphs => u16_at(t, p.at + i * 2) == glyph,
+        .Classes => u16_at(t, p.at + i * 2) == class_in(t, p.base, glyph),
+        .Coverages => coverage_index(t, child(t, p.base, p.at + i * 2), glyph) != NOT_FOUND,
+    }
+}
+
+/// The first glyph from `from` on that counts, if it matches value `i` of the pattern.
+priv fn find_ahead(mut s: Shaper, x: Tables, from: u64, p: Pattern, i: u64, around: bool) -> u64 {
+    let at = from
+    while at < s.slots.len() && use_work(mut s, 1) {
+        let slot = s.slots[at]
+        let how = counts(s, x, slot, s.flag, around)
+        if how != .No {
+            if matches(x.t, p, i, slot.id) || (p.by == .Any && how == .Yes) { return at }
+            if how == .Yes { return NOT_FOUND }
+        }
+        at += 1
+    }
+    NOT_FOUND
+}
+
+/// The same before `end`, backwards.
+priv fn find_behind(mut s: Shaper, x: Tables, end: u64, flag: u32, p: Pattern, i: u64, around: bool) -> u64 {
+    let at = end
+    while at > 0 && use_work(mut s, 1) {
+        at -= 1
+        let slot = s.slots[at]
+        let how = counts(s, x, slot, flag, around)
+        if how != .No {
+            if matches(x.t, p, i, slot.id) || (p.by == .Any && how == .Yes) { return at }
+            if how == .Yes { return NOT_FOUND }
+        }
+    }
+    NOT_FOUND
+}
+
+priv fn match_ahead(mut s: Shaper, x: Tables, from: u64, p: Pattern) -> bool {
+    let at = from
+    for i in 0..p.count {
+        let found = find_ahead(mut s, x, at, p, i, true)
+        if found == NOT_FOUND { return false }
+        at = found + 1
+    }
+    true
+}
+
+priv fn match_behind(mut s: Shaper, x: Tables, p: Pattern) -> bool {
+    let end = s.out
+    for i in 0..p.count {
+        end = find_behind(mut s, x, end, s.flag, p, i, true)
+        if end == NOT_FOUND { return false }
+    }
+    true
+}
+
+@inline
+priv fn lig_component(slot: Slot) -> u32 { if slot.lig & LIG_ITSELF != 0 { 0 } else { slot.lig & LIG_NUMBER } }
+
+/// Matches the glyphs after the current one with the pattern and puts the places of all, the current one's first, in
+/// `found`. False if they don't match or belong to different components of an earlier ligature.
+priv fn match_input(mut s: Shaper, x: Tables, p: Pattern, mut found: [u64]) -> bool {
+    if p.count >= MAX_MATCH { return false }
+    let first = s.slots[s.next]
+    let serial = first.lig >> 8
+    let component = lig_component(first)
+    found[0] = s.next
+    // Whether the ligature the first glyph sits on is known to be passed over by this lookup.
+    let base_checked = false
+    for i in 0..p.count {
+        let at = find_ahead(mut s, x, found[i] + 1, p, i, false)
+        if at == NOT_FOUND { return false }
+        found[i + 1] = at
+        let slot = s.slots[at]
+        if serial != 0 && component != 0 {
+            if (slot.lig >> 8 != serial || lig_component(slot) != component) && !base_checked {
+                if !sits_on_ignored(mut s, x, serial) { return false }
+                base_checked = true
+            }
+        } else if slot.lig >> 8 != 0 && lig_component(slot) != 0 && slot.lig >> 8 != serial {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sits_on_ignored(mut s: Shaper, x: Tables, serial: u32) -> bool {
+    let at = s.out
+    while at > 0 && s.slots[at - 1].lig >> 8 == serial && use_work(mut s, 1) {
+        at -= 1
+        if lig_component(s.slots[at]) == 0 { return is_ignored(x, s.slots[at], s.flag) }
+    }
+    false
+}
+
+// Moving through the text
+
+/// Moves `n` glyphs over the gap.
+@inline
+priv fn advance_by(mut s: Shaper, n: u64) {
+    if s.out != s.next { s.slots.copy_within(s.out, s.next, n) }
+    s.out += n
+    s.next += n
+}
+
+/// Makes the glyph with `to` before it, over both parts, the current one.
+priv fn move_to(mut s: Shaper, to: u64) {
+    if to >= s.out {
+        let n = to - s.out
+        advance_by(mut s, n)
+        return
+    }
+    let n = s.out - to
+    s.out -= n
+    s.next -= n
+    if s.out != s.next { s.slots.copy_within(s.next, s.out, n) }
+}
+
+@inline
+priv fn glyphs_left(s: Shaper) -> u64 { s.slots.len() - s.next }
+
+// Contextual lookups
+
+priv struct Rule { before: Pattern, input: Pattern, after: Pattern, records: u64, record_count: u64 }
+
+/// `GSUB` 5 and 6, `GPOS` 7 and 8; `chained` for the ones that also look around their input.
+priv fn apply_context(mut s: Shaper, x: Tables, chained: bool, at: u64, depth: u32) -> bool {
+    let t = x.t
+    let glyph = s.slots[s.next].id
+    let format = u16_at(t, at)
+    if format == 3 {
+        let rule = coverage_rule(t, chained, at)
+        if rule.input.count == 0 || !matches(t, rule.input, 0, glyph) { return false }
+        rule.input.at += 2
+        rule.input.count -= 1
+        return apply_rule(mut s, x, rule, depth)
+    }
+    if format != 1 && format != 2 { return false }
+    let covered = coverage_index(t, child(t, at, at + 2), glyph)
+    if covered == NOT_FOUND { return false }
+    let by: Compare = if format == 1 { .Glyphs } else { .Classes }
+    let before: u64 = 0
+    let input: u64 = 0
+    let after: u64 = 0
+    let sets = at + 4
+    let set = covered
+    if format == 2 {
+        if chained {
+            before = child(t, at, at + 4)
+            input = child(t, at, at + 6)
+            after = child(t, at, at + 8)
+            sets = at + 10
+        } else {
+            input = child(t, at, at + 4)
+            sets = at + 6
+        }
+        set = class_in(t, input, glyph).to_u64()
+    }
+    if set >= count_at(t, sets) { return false }
+    let rules = child(t, at, sets + 2 + set * 2)
+    if rules == 0 { return false }
+    for i in 0..count_at(t, rules) {
+        if !use_work(mut s, 1) { return false }
+        let from = child(t, rules, rules + 2 + i * 2)
+        if from == 0 { continue }
+        let rule = listed_rule(t, chained, from, by, before, input, after)
+        if rule.input.count == NOT_FOUND { continue }
+        if apply_rule(mut s, x, rule, depth) { return true }
+    }
+    false
+}
+
+/// A rule of formats 1 and 2, whose input leaves out the first glyph. An input count of `NOT_FOUND` is a broken rule.
+priv fn listed_rule(t: [u8], chained: bool, from: u64, by: Compare, before: u64, input: u64, after: u64) -> Rule {
+    let none = Pattern { by, base: 0, at: 0, count: 0 }
+    if !chained {
+        let count = count_at(t, from)
+        let rest = if count == 0 { NOT_FOUND } else { count - 1 }
+        return Rule {
+            before: none, after: none,
+            input: Pattern { by, base: input, at: from + 4, count: rest },
+            records: from + 4 + (if count == 0 { 0 } else { rest * 2 }),
+            record_count: count_at(t, from + 2),
+        }
+    }
+    let behind = Pattern { by, base: before, at: from + 2, count: count_at(t, from) }
+    let at = behind.at + behind.count * 2
+    let count = count_at(t, at)
+    if count == 0 { return Rule { before: none, after: none, input: Pattern { count: NOT_FOUND, ..none }, records: 0, record_count: 0 } }
+    let middle = Pattern { by, base: input, at: at + 2, count: count - 1 }
+    at = middle.at + middle.count * 2
+    let ahead = Pattern { by, base: after, at: at + 2, count: count_at(t, at) }
+    at = ahead.at + ahead.count * 2
+    Rule { before: behind, input: middle, after: ahead, records: at + 2, record_count: count_at(t, at) }
+}
+
+/// The one rule of a format 3 subtable, with the first glyph's coverage still in its input.
+priv fn coverage_rule(t: [u8], chained: bool, at: u64) -> Rule {
+    let none = Pattern { by: .Coverages, base: at, at: 0, count: 0 }
+    if !chained {
+        let input = Pattern { at: at + 6, count: count_at(t, at + 2), ..none }
+        return Rule { before: none, input, after: none, records: input.at + input.count * 2, record_count: count_at(t, at + 4) }
+    }
+    let before = Pattern { at: at + 4, count: count_at(t, at + 2), ..none }
+    let from = before.at + before.count * 2
+    let input = Pattern { at: from + 2, count: count_at(t, from), ..none }
+    from = input.at + input.count * 2
+    let after = Pattern { at: from + 2, count: count_at(t, from), ..none }
+    from = after.at + after.count * 2
+    Rule { before, input, after, records: from + 2, record_count: count_at(t, from) }
+}
+
+/// Applies the rule's lookups if it matches, and moves past its input.
+priv fn apply_rule(mut s: Shaper, x: Tables, rule: Rule, depth: u32) -> bool {
+    let room = [0u64; 64]
+    if !match_input(mut s, x, rule.input, mut room) { return false }
+    let count = rule.input.count + 1
+    if !match_ahead(mut s, x, room[rule.input.count] + 1, rule.after) || !match_behind(mut s, x, rule.before) { return false }
+    // Lookups can change the number of glyphs, so count places over both parts of the buffer from here on.
+    let gap = s.next - s.out
+    let end = room[count - 1] + 1 - gap
+    for i in 0..count { room[i] -= gap }
+    for r in 0..rule.record_count {
+        let record = rule.records + r * 4
+        let which = count_at(x.t, record)
+        if which >= count { continue }
+        if !use_work(mut s, 1) { break }
+        let old_len = s.out + glyphs_left(s)
+        if room[which] >= old_len { continue }
+        move_to(mut s, room[which])
+        if !apply_nested(mut s, x, u16_at(x.t, record + 2), depth + 1) { continue }
+        let new_len = s.out + glyphs_left(s)
+        if new_len > old_len {
+            // The new glyphs come after the one replaced, and later records may name them.
+            let grown = new_len - old_len
+            end += grown
+            if count + grown > MAX_MATCH { break }
+            let i = count
+            while i > which + 1 {
+                i -= 1
+                room[i + grown] = room[i] + grown
+            }
+            for j in which + 1..which + 1 + grown { room[j] = room[j - 1] + 1 }
+            count += grown
+        } else if new_len < old_len {
+            let shrunk = old_len - new_len
+            if end < room[which] + shrunk {
+                shrunk = if end > room[which] { end - room[which] } else { 0 }
+                end = room[which]
+            } else {
+                end -= shrunk
+            }
+            let dropped = std.num.min(shrunk, count - which - 1)
+            for i in which + 1..count - dropped { room[i] = room[i + dropped] - std.num.min(shrunk, room[i + dropped]) }
+            count -= dropped
+        }
+    }
+    move_to(mut s, std.num.min(end, s.out + glyphs_left(s)))
+    true
+}
+
+/// Applies a lookup named by a rule to the current glyph alone.
+priv fn apply_nested(mut s: Shaper, x: Tables, index: u32, depth: u32) -> bool {
+    if depth > MAX_NESTING { return false }
+    let lookup = lookup_at(x.t, index)
+    if lookup == 0 { return false }
+    let flag = s.flag
+    s.flag = lookup_flag(x.t, lookup)
+    forget_base(mut s)
+    let applied = false
+    for i in 0..count_at(x.t, lookup + 4) {
+        if !use_work(mut s, 1) { break }
+        let sub = subtable_at(x, lookup, i)
+        if apply_subtable(mut s, x, sub.kind, sub.at, depth) {
+            applied = true
+            break
+        }
+    }
+    s.flag = flag
+    forget_base(mut s)
+    applied
+}
+
+@inline
+priv fn apply_subtable(mut s: Shaper, x: Tables, kind: u32, at: u64, depth: u32) -> bool {
+    if at == 0 { return false }
+    if x.is_gpos { apply_gpos(mut s, x, kind, at, depth) } else { apply_gsub(mut s, x, kind, at, depth) }
+}
+
+@inline
+priv fn forget_base(mut s: Shaper) {
+    s.base = NOT_FOUND
+    s.base_until = 0
+}
+
+// Lookups
+
+priv fn lookup_at(t: [u8], index: u32) -> u64 {
+    let list = child(t, 0, 8)
+    if list == 0 || index >= u16_at(t, list) { return 0 }
+    child(t, list, list + 2 + index.to_u64() * 2)
+}
+
+/// The lookup's flags, with the mark filtering set in the upper half.
+priv fn lookup_flag(t: [u8], lookup: u64) -> u32 {
+    let flag = u16_at(t, lookup + 2)
+    if flag & USE_MARK_SET == 0 { return flag }
+    flag | (u16_at(t, lookup + 6 + count_at(t, lookup + 4) * 2) << 16)
+}
+
+/// Subtable `i` with its real type and place if it's an extension, without its coverage. `at` is 0 if it's missing.
+priv fn subtable_at(x: Tables, lookup: u64, i: u64) -> Subtable {
+    let kind = u16_at(x.t, lookup)
+    let at = child(x.t, lookup, lookup + 6 + i * 2)
+    let extension: u32 = if x.is_gpos { 9 } else { 7 }
+    if kind == extension && at != 0 {
+        kind = u16_at(x.t, at + 2)
+        let offset = u32_at(x.t, at + 4)
+        at = if offset == 0 || kind == extension { 0 } else { at + offset.to_u64() }
+    }
+    Subtable { kind, at, first: 0, last: 0xffff }
+}
+
+/// The coverage of the glyphs a subtable can start at.
+priv fn start_coverage(x: Tables, sub: Subtable) -> u64 {
+    let t = x.t
+    let context: u32 = if x.is_gpos { 7 } else { 5 }
+    if u16_at(t, sub.at) == 3 {
+        if sub.kind == context { return child(t, sub.at, sub.at + 6) }
+        if sub.kind == context + 1 { return child(t, sub.at, sub.at + 6 + count_at(t, sub.at + 2) * 2) }
+    }
+    child(t, sub.at, sub.at + 2)
+}
+
+/// Narrows the subtable to the glyphs its coverage spans. False if it can't match any glyph of the text; short
+/// coverages are checked glyph by glyph.
+priv fn may_match(s: Shaper, x: Tables, mut sub: Subtable) -> bool {
+    let t = x.t
+    let at = start_coverage(x, sub)
+    let count = count_at(t, at + 2)
+    if at == 0 || count == 0 { return false }
+    if u16_at(t, at) == 1 {
+        sub.first = u16_at(t, at + 4)
+        sub.last = u16_at(t, at + 2 + count * 2)
+        if count > 64 { return true }
+        for i in 0..count { if was_seen(s, u16_at(t, at + 4 + i * 2)) { return true } }
+        return false
+    }
+    sub.first = u16_at(t, at + 4)
+    sub.last = u16_at(t, at + 6 + (count - 1) * 6)
+    if count > 32 { return true }
+    for i in 0..count {
+        let first = u16_at(t, at + 4 + i * 6)
+        let last = u16_at(t, at + 6 + i * 6)
+        if last >= first + 32 { return true }
+        for glyph in first..last + 1 { if was_seen(s, glyph) { return true } }
+    }
+    false
+}
+
+/// Applies one lookup to the whole text.
+priv fn apply_lookup(mut s: Shaper, x: Tables, index: u32) {
+    let lookup = lookup_at(x.t, index)
+    if lookup == 0 { return }
+    s.subtables.clear()
+    for i in 0..count_at(x.t, lookup + 4) {
+        if !use_work(mut s, 1) { return }
+        let sub = subtable_at(x, lookup, i)
+        if sub.at != 0 && may_match(s, x, mut sub) { s.subtables.push(sub) }
+    }
+    if s.subtables.is_empty() { return }
+    s.flag = lookup_flag(x.t, lookup)
+    forget_base(mut s)
+    if !x.is_gpos && s.subtables[0].kind == 8 { return apply_backwards(mut s, x) }
+    s.out = 0
+    s.next = 0
+    while s.next < s.slots.len() {
+        let slot = s.slots[s.next]
+        let applied = false
+        if !is_ignored(x, slot, s.flag) {
+            for i in 0..s.subtables.len() {
+                let sub = s.subtables[i]
+                if slot.id < sub.first || slot.id > sub.last { continue }
+                if !use_work(mut s, 1) { break }
+                if apply_subtable(mut s, x, sub.kind, sub.at, 0) {
+                    applied = true
+                    break
+                }
+            }
+        }
+        if s.work == 0 { break }
+        if !applied { advance_by(mut s, 1) }
+    }
+    let left = glyphs_left(s)
+    advance_by(mut s, left)
+    s.slots.truncate(s.out)
+}
+
+// Features
+
+priv const DFLT: u32 = 0x44464c54
+priv const LATN: u32 = 0x6c61746e
+
+/// Features that `letter-spacing` turns off, as bits of [[feature_bit]].
+priv const LIGATURE_FEATURES: u32 = 0x38
+/// Features whose lookups must stop at zero width joiners.
+priv const JOINER_FEATURES: u32 = 0x180
+
+/// The bit of a feature that shaping applies, 0 for any other.
+priv fn feature_bit(tag: u32) -> u32 {
+    match tag {
+        0x63636d70 => 0x1, // ccmp
+        0x6c6f636c => 0x2, // locl
+        0x726c6967 => 0x4, // rlig
+        0x6c696761 => 0x8, // liga
+        0x636c6967 => 0x10, // clig
+        0x63616c74 => 0x20, // calt
+        0x6b65726e => 0x40, // kern
+        0x6d61726b => 0x80, // mark
+        0x6d6b6d6b => 0x100, // mkmk
+        _ => 0,
+    }
+}
+
+/// The default language's features for a script, 0 if there are none.
+priv fn default_language(t: [u8], script: u32) -> u64 {
+    let list = child(t, 0, 4)
+    if list == 0 { return 0 }
+    for tag in [script, DFLT, 0x64666c74, LATN] {
+        for i in 0..count_at(t, list) {
+            let record = list + 2 + i * 6
+            if u32_at(t, record) == tag {
+                let found = child(t, list, record + 4)
+                return if found == 0 { 0 } else { child(t, found, found) }
+            }
+        }
+    }
+    0
+}
+
+/// Set in a collected lookup unless it goes before all others.
+priv const IN_ORDER: u32 = 0x2_0000
+
+/// Puts the lookups to apply, in order, in `out`: `IN_ORDER | index << 1`, with the lowest bit set if the lookup must
+/// stop at zero width joiners.
+priv fn collect_lookups(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut out: Vec<u32>) {
+    out.clear()
+    let t = x.t
+    let language = default_language(t, script)
+    let list = child(t, 0, 6)
+    if language == 0 || list == 0 { return }
+    let wanted: u32 = if ligatures { 0x1ff } else { 0x1ff ^ LIGATURE_FEATURES }
+    let required = u16_at(t, language + 2)
+    for i in 0..count_at(t, language + 4) + 1 {
+        if !use_work(mut s, 1) { return }
+        // The required feature counts whatever its tag. As in HarfBuzz, its substitutions precede those of all others,
+        // unless it is one of them.
+        let index = if i == 0 { required } else { u16_at(t, language + 4 + i * 2) }
+        if index >= u16_at(t, list) { continue }
+        let record = list + 2 + index.to_u64() * 6
+        let bit = feature_bit(u32_at(t, record))
+        if i != 0 && wanted & bit == 0 { continue }
+        wanted &= ~bit
+        let feature = child(t, list, record + 4)
+        if feature == 0 { continue }
+        let bits: u32 = if bit & JOINER_FEATURES != 0 { 1 } else { 0 }
+        if bit != 0 || x.is_gpos { bits |= IN_ORDER }
+        for j in 0..count_at(t, feature + 2) {
+            if !use_work(mut s, 1) { return }
+            out.push((u16_at(t, feature + 4 + j * 2) << 1) | bits)
+        }
+    }
+    out.sort_unstable()
+}
+
+/// Applies the script's lookups of one table.
+priv fn apply_table(mut s: Shaper, x: Tables, script: u32, ligatures: bool, mut lookups: Vec<u32>) {
+    collect_lookups(mut s, x, script, ligatures, mut lookups)
+    for i in 0..lookups.len() {
+        // The same lookup twice in a row is one lookup; the later entry is the stricter one.
+        if i + 1 < lookups.len() && lookups[i + 1] >> 1 == lookups[i] >> 1 { continue }
+        s.past_joiners = lookups[i] & 1 == 0
+        if !use_work(mut s, s.slots.len()) { return }
+        apply_lookup(mut s, x, (lookups[i] >> 1) & 0xffff)
+    }
+}

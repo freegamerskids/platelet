@@ -1,0 +1,9 @@
+/// HTML and CSS cards to PNG.
+Package {
+    name: "platelet"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "base" }, Dep { name: "css" }, Dep { name: "font" }, Dep { name: "layout" }, Dep { name: "picture" }, Dep { name: "png" }, Dep { name: "raster" }, Dep { name: "text" }]
+    ffi: Ffi { symbols: ["platelet_*"] }
+}

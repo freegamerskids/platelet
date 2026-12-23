@@ -1,0 +1,120 @@
+/// Which face draws a character: `font-family` lists, and matching by slant and weight.
+namespace text
+
+/// No face, tail or other index.
+priv const NONE: u32 = 0xffff_ffff
+/// An entry of [[Chain.ascii]] nobody has asked for yet.
+priv const UNKNOWN: u32 = 0xffff_fffe
+
+/// Every face in the order CSS tries them for one `font-family`, weight and slant.
+pub struct Chain {
+    families: u32
+    weight: f32
+    italic: bool
+    order: Vec<u32>
+    /// Face of each ASCII character: [[UNKNOWN]] until looked up, [[NONE]] if no face has it.
+    ascii: Vec<u32>
+}
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// A family name without surrounding white space and quotes.
+priv fn bare_name(name: str) -> (u64, u64) {
+    let from: u64 = 0
+    let to = name.len()
+    while from < to && is_blank_byte(name.byte(from)) { from += 1 }
+    while to > from && is_blank_byte(name.byte(to - 1)) { to -= 1 }
+    if to - from >= 2 && (name.byte(from) == '"' || name.byte(from) == '\'') && name.byte(to - 1) == name.byte(from) {
+        from += 1
+        to -= 1
+    }
+    (from, to)
+}
+
+priv fn same_family(a: str, b: str) -> bool {
+    let (a0, a1) = bare_name(a)
+    let (b0, b1) = bare_name(b)
+    if a1 - a0 != b1 - b0 { return false }
+    for i in 0..a1 - a0 {
+        if std.text.ascii_lower(a.byte(a0 + i)) != std.text.ascii_lower(b.byte(b0 + i)) { return false }
+    }
+    true
+}
+
+priv fn is_generic(name: str) -> bool {
+    for g in ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji"] {
+        if same_family(name, g) { return true }
+    }
+    false
+}
+
+/// How far a face with weights `lo` to `hi` is from `weight`, smaller is better: CSS looks in one
+/// direction first, then in the other, and from 400 to 500 it tries up to 500 before going down.
+priv fn weight_rank(weight: f32, lo: f32, hi: f32) -> u64 {
+    if weight >= lo && weight <= hi { return 0 }
+    let above = lo > weight
+    let gap = if above { lo - weight } else { weight - hi }
+    let group: u64 = if weight >= 400.0 && weight <= 500.0 {
+        if above && lo <= 500.0 { 0 } else if above { 2 } else { 1 }
+    } else if above == (weight > 500.0) {
+        0
+    } else {
+        1
+    }
+    (group << 16) + std.num.min<u64>((gap * 16.0).to_u64(), 0xffff)
+}
+
+pub fn Chain.new(f: Fonts, families: [str], list: u32, weight: f32, italic: bool) -> Chain {
+    // One number per face that sorts by family, slant, weight, then registration.
+    let keys: Vec<u64> = Vec.with_capacity(f.faces.len())
+    for i in 0..std.num.min<u64>(f.faces.len(), 0xff_ffff) {
+        let face = f.faces[i].font
+        let tier: u64 = 0
+        while tier < families.len() && (!same_family(families[tier], f.faces[i].family) || is_generic(families[tier])) { tier += 1 }
+        let (lo, hi) = face.weights()
+        let slant: u64 = if face.is_italic() == italic { 0 } else { 1 }
+        keys.push((std.num.min<u64>(tier, 0xf_ffff) << 43) + (slant << 42) + (weight_rank(weight, lo, hi) << 24) + i)
+    }
+    keys.sort_unstable()
+    let order: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in keys { order.push((k & 0xff_ffff).to_u32()) }
+    Chain { families: list, weight, italic, order: move order, ascii: Vec.filled(128, UNKNOWN) }
+}
+
+/// The first face that has `ch`, or [[NONE]].
+pub fn Chain.find(c: Chain, f: Fonts, ch: u32) -> u32 {
+    for i in c.order {
+        if f.faces[i].font.glyph(ch) != 0 { return i }
+    }
+    NONE
+}
+
+/// [[Chain.find]], remembering ASCII.
+pub fn Chain.face(mut c: Chain, f: Fonts, ch: u32) -> u32 {
+    if ch >= 128 { return c.find(f, ch) }
+    let known = c.ascii[ch]
+    if known != UNKNOWN { return known }
+    let found = c.find(f, ch)
+    c.ascii[ch] = found
+    found
+}
+
+/// The face for a character with its marks and joiners: the first that has all of them, so that
+/// they are drawn together, or else the one that has the first.
+pub fn Chain.face_of_cluster(mut c: Chain, f: Fonts, cluster: [u32]) -> u32 {
+    if cluster.len() > 1 {
+        for i in c.order {
+            let all = for ch in cluster {
+                if !is_ignorable(ch) && f.faces[i].font.glyph(ch) == 0 { break false }
+            } else { true }
+            if all { return i }
+        }
+    }
+    c.face(f, cluster[0])
+}
+
+/// The font whose metrics a style uses, whatever characters it shows: the first with a space.
+pub fn Chain.primary(mut c: Chain, f: Fonts) -> u32 {
+    let found = c.face(f, ' ')
+    if found == NONE && c.order.len() > 0 { c.order[0] } else { found }
+}
